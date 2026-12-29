@@ -1,0 +1,210 @@
+BehaviorTree "{416CB427D450E3D1}AI/BehaviorTrees/SoldierBrain/SLB_Soldier.bt" {
+ Name "AI/BehaviorTrees/SoldierBrain/SLB_Soldier.bt"
+ Nodes {
+  RootNode Root {
+   Name "Root"
+   EditorPos 0 0
+   Nodes {
+    Parallel Parallel {
+     Name "Parallel"
+     EditorPos 0 100
+     Nodes {
+      SLB_ActTask "SLB_Act Task" {
+       Name "SLB_Act Task"
+       EditorPos 900 450
+       OutPorts {
+        SingleOutputPortContainer SingleOutputPortContainer {
+         Port 0
+         PortName "Move"
+        }
+        SingleOutputPortContainer SingleOutputPortContainer {
+         Port 1
+         PortName "MovePosition"
+        }
+        SingleOutputPortContainer SingleOutputPortContainer {
+         Port 2
+         PortName "AutoOrientation"
+        }
+        SingleOutputPortContainer SingleOutputPortContainer {
+         Port 3
+         PortName "Aim"
+        }
+        SingleOutputPortContainer SingleOutputPortContainer {
+         Port 4
+         PortName "AimPosition"
+        }
+        SingleOutputPortContainer SingleOutputPortContainer {
+         Port 5
+         PortName "Fire"
+        }
+       }
+      }
+      Selector Selector {
+       Name "Selector"
+       EditorPos 1050 525
+       Nodes {
+        DecoTestVariable "Test Variable" {
+         Name "Test Variable"
+         EditorPos 1200 600
+         Nodes {
+          Sequence Sequence {
+           Name "Sequence"
+           EditorPos 150 75
+           Nodes {
+            AITaskMove Move {
+             Name "Move"
+             EditorPos 300 150
+             InTargetLocation 1
+             InPrecisionXZ -1
+             InAutoOrientation 2
+             PrecisionXZ 0.4
+             OrientationType ToPoint
+             RequestResult 6
+            }
+            AITaskReturnState "Return State" {
+             Name "Return State"
+             EditorPos 450 225
+             Result RUNNING
+            }
+           }
+          }
+         }
+         AbortType AbortChildrenBranchAndParentFurtherChildren
+         InVariable 0
+         TestType EqualsValue
+         TestValue "true"
+        }
+        AITaskReturnState "Return State" {
+         Name "Return State"
+         EditorPos 1350 675
+         Result RUNNING
+        }
+       }
+      }
+      Selector Selector {
+       Name "Selector"
+       EditorPos 1500 750
+       Nodes {
+        DecoTestVariable "Test Variable" {
+         Name "Test Variable"
+         EditorPos 1650 825
+         Nodes {
+          AITaskCharacterAim "Character Aim" {
+           Name "Character Aim"
+           EditorPos 600 300
+           InAimAtPosition 4
+           InEntity -1
+           PrecisionXZ 0
+           PrecisionY 0
+           InPrecisionXZ -1
+           InPrecisionY -1
+           InAimOffset -1
+           AimType Weapon
+          }
+         }
+         AbortType AbortChildrenBranchAndParentFurtherChildren
+         InVariable 3
+         TestType EqualsValue
+         TestValue "true"
+        }
+        AITaskReturnState "Return State" {
+         Name "Return State"
+         EditorPos 1800 900
+         Result RUNNING
+        }
+       }
+      }
+      Selector Selector {
+       Name "Selector"
+       EditorPos 1950 975
+       Nodes {
+        DecoTestVariable "Test Variable" {
+         Name "Test Variable"
+         EditorPos 2100 1050
+         Nodes {
+          AITaskFire Fire {
+           Name "Fire"
+           EditorPos 750 375
+           Period 0.1
+           KeepFiring 1
+          }
+         }
+         AbortType AbortChildrenBranchAndParentFurtherChildren
+         InVariable 5
+         TestType EqualsValue
+         TestValue "true"
+        }
+        AITaskReturnState "Return State" {
+         Name "Return State"
+         EditorPos 2250 1125
+         Result RUNNING
+        }
+       }
+      }
+     }
+     UseChildResult -1
+    }
+   }
+  }
+ }
+ Variables {
+  BtVariableBool move {
+   Flags 0
+   Desc "bool"
+  }
+  BtVariableVector movePosition {
+   Flags 0
+   Desc "vector"
+  }
+  BtVariableBool autoOrientation {
+   Flags 0
+   Desc "bool"
+  }
+  BtVariableBool aim {
+   Flags 0
+   Desc "bool"
+  }
+  BtVariableVector aimPosition {
+   Flags 0
+   Desc "vector"
+  }
+  BtVariableBool fire {
+   Flags 0
+   Desc "bool"
+  }
+  BtVariableInteger moveResult {
+   Flags 0
+   Desc "int"
+  }
+ }
+ VariablesRefs {
+  VariableReference move {
+   VariableType 0
+   EditorPos 0 0
+  }
+  VariableReference movePosition {
+   VariableType 1
+   EditorPos 100 0
+  }
+  VariableReference autoOrientation {
+   VariableType 2
+   EditorPos 200 0
+  }
+  VariableReference aim {
+   VariableType 3
+   EditorPos 300 0
+  }
+  VariableReference aimPosition {
+   VariableType 4
+   EditorPos 400 0
+  }
+  VariableReference fire {
+   VariableType 5
+   EditorPos 500 0
+  }
+  VariableReference moveResult {
+   VariableType 6
+   EditorPos 600 0
+  }
+ }
+}
