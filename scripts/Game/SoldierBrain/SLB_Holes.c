@@ -41,7 +41,7 @@ class SLB_Holes : Managed
 		vector min, max;
 		house.GetWorldBounds(min, max);
 		GetGame().GetWorld().QueryEntitiesBySphere((min + max) * 0.5, vector.Distance(min, max) * 0.5, OnEntity, null, EQueryEntitiesFlags.ALL);
-		Print(string.Format("[SLB HOLES] %1 panes, %2 holes in the house at %3", m_iPanes, m_aHoles.Count(), house.GetOrigin()));
+		SLB_Debug.Say(string.Format("[SLB HOLES] %1 panes, %2 holes in the house at %3", m_iPanes, m_aHoles.Count(), house.GetOrigin()));
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -65,7 +65,7 @@ class SLB_Holes : Managed
 			}
 		}
 
-		Print(string.Format("[SLB HOLES] no panes, %1 open windows and doors of %2", m_aHoles.Count(), house.m_aPosts.Count()));
+		SLB_Debug.Say(string.Format("[SLB HOLES] no panes, %1 open windows and doors of %2", m_aHoles.Count(), house.m_aPosts.Count()));
 	}
 
 	protected static const ref array<float> HEIGHTS = {1.4, 1.6, 1.2};

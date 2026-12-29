@@ -14,6 +14,10 @@ class SLB_Post : Managed
 //! All firing posts of one entity. They are searched once and then shared by all groups.
 class SLB_PostSet : Managed
 {
+	// Throws up or down the stairs which worked out before, from where and to where
+	ref array<vector> m_aThrowFrom = {};
+	ref array<vector> m_aThrowTo = {};
+
 	IEntity m_Entity;
 	ref array<ref SLB_Post> m_aPosts = {};
 	ref array<vector> m_aPlaces = {};	//!< Somewhere to stand in every room, on the navmesh
@@ -140,7 +144,7 @@ class SLB_PostSet : Managed
 		if (!outside || reached < ENOUGH * m_aPlaces.Count())
 		{
 			if (SLB_Perf.s_bLog)
-				Print(string.Format("[SLB HOME] from %1: %2 of %3 places, way out %4, lowest %5", m_Reach.m_vCenter, reached, m_aPlaces.Count(), outside, m_Reach.DescribeLowest(m_Entity)));
+				SLB_Debug.Say(string.Format("[SLB HOME] from %1: %2 of %3 places, way out %4, lowest %5", m_Reach.m_vCenter, reached, m_aPlaces.Count(), outside, m_Reach.DescribeLowest(m_Entity)));
 			if (outside && reached > m_iBest)
 			{
 				m_iBest = reached;
@@ -185,7 +189,7 @@ class SLB_PostSet : Managed
 				m_aPosts.RemoveOrdered(k);
 		}
 
-		Print(string.Format("[SLB HOME] %1: a way leads to %2 of %3 places and %4 of %5 windows and doors, known after %6 s", m_Entity.GetPrefabData().GetPrefabName(), m_aPlaces.Count(), places, m_aPosts.Count(), posts, 0.001 * (SLB_Utils.GetTime() - m_fReachSince_ms)));
+		SLB_Debug.Say(string.Format("[SLB HOME] %1: a way leads to %2 of %3 places and %4 of %5 windows and doors, known after %6 s", m_Entity.GetPrefabData().GetPrefabName(), m_aPlaces.Count(), places, m_aPosts.Count(), posts, 0.001 * (SLB_Utils.GetTime() - m_fReachSince_ms)));
 		m_bReachKnown = true;
 		m_Map = m_Reach;
 		m_Map.Share();
@@ -284,7 +288,7 @@ class SLB_PostSet : Managed
 			}
 		}
 
-		Print(string.Format("[SLB HOME] a ladder up to %1, %2 places on the roof", m_fLadderTop, m_aRoof.Count()));
+		SLB_Debug.Say(string.Format("[SLB HOME] a ladder up to %1, %2 places on the roof", m_fLadderTop, m_aRoof.Count()));
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -440,7 +444,7 @@ class SLB_BuildingPosts : SLB_PostSet
 		vector center = (m_vMin + m_vMax) * 0.5;
 		m_bNavmesh = SLB_Navmesh.Load(m_Pathfinding, center, 0.5 * vector.DistanceXZ(m_vMin, m_vMax) + 4) || time - m_fNavmeshSince_ms > NAVMESH_WAIT_MS;
 		if (m_bNavmesh && time - m_fNavmeshSince_ms > 50)
-			Print(string.Format("[SLB HOME] waited %1 s for the walking data at %2: %3", (time - m_fNavmeshSince_ms) * 0.001, center, SLB_Navmesh.Describe(m_Pathfinding, center)));
+			SLB_Debug.Say(string.Format("[SLB HOME] waited %1 s for the walking data at %2: %3", (time - m_fNavmeshSince_ms) * 0.001, center, SLB_Navmesh.Describe(m_Pathfinding, center)));
 
 		return m_bNavmesh;
 	}
@@ -463,15 +467,15 @@ class SLB_BuildingPosts : SLB_PostSet
 			if (m_iNextColumn >= m_aColumns.Count())
 			{
 				m_bReady = true;
-				Print(string.Format("[SLB HOME] %1: %2 places, %3 posts at windows and doors", m_Entity.GetPrefabData().GetPrefabName(), m_aPlaces.Count(), m_aPosts.Count()));
+				SLB_Debug.Say(string.Format("[SLB HOME] %1: %2 places, %3 posts at windows and doors", m_Entity.GetPrefabData().GetPrefabName(), m_aPlaces.Count(), m_aPosts.Count()));
 				if (m_aPosts.IsEmpty())
 				{
 					foreach (string name, int count : m_mBlocked)
-						Print(string.Format("[SLB HOME] view blocked %1 times by %2", count, name));
+						SLB_Debug.Say(string.Format("[SLB HOME] view blocked %1 times by %2", count, name));
 				}
 
 				if (m_aPlaces.IsEmpty())
-					Print(string.Format("[SLB HOME] no place inside %1: %2 floor points, no headroom %3, no ceiling %4, not walkable %5, not indoors %6, for example %7", m_Entity.GetPrefabData().GetPrefabName(), m_iFloors, m_iNoHeadroom, m_iNoCeiling, m_iNoNavmesh, m_iNoWalls, m_sFloors));
+					SLB_Debug.Say(string.Format("[SLB HOME] no place inside %1: %2 floor points, no headroom %3, no ceiling %4, not walkable %5, not indoors %6, for example %7", m_Entity.GetPrefabData().GetPrefabName(), m_iFloors, m_iNoHeadroom, m_iNoCeiling, m_iNoNavmesh, m_iNoWalls, m_sFloors));
 
 				m_aColumns.Clear();
 				return;

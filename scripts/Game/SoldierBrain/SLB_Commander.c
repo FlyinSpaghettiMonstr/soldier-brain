@@ -201,12 +201,6 @@ class SLB_Commander : GenericEntity
 	}
 
 	//------------------------------------------------------------------------------------------------
-	bool IsAlarmRaised()
-	{
-		return m_fAlarm_ms >= 0;
-	}
-
-	//------------------------------------------------------------------------------------------------
 	//! Called when the first enemy has been reported
 	ScriptInvokerVoid GetOnAlarm()
 	{

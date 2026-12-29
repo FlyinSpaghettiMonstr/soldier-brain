@@ -75,6 +75,7 @@ class SLB_FightTest : GenericEntity
 		m_vStart = m_Group.GetOrigin();
 		m_vEnemy = m_vHouse;
 		FindHouse();
+		BeginMeasure();
 		Print(string.Format("[SLB FIGHT] patrol of %1, garrison of %2, waypoint %3", m_iMen, m_iEnemies, m_Group.GetCurrentWaypoint()));
 		GetGame().GetCallqueue().CallLater(Step, 1000, true);
 		if (m_bCamera)
@@ -357,7 +358,7 @@ class SLB_FightTest : GenericEntity
 			m_aMen.Insert(utility);
 			m_aCharacters.Insert(ChimeraCharacter.Cast(man.GetControlledEntity()));
 			if (m_bBrain && utility.SLB_GiveBrain())
-				utility.m_SLB_Brain.m_bDebug = true;
+				utility.m_SLB_Brain.m_bDebug = SLB_Debug.s_bOn;
 		}
 
 		if (m_vHouse != vector.Zero)
@@ -372,9 +373,9 @@ class SLB_FightTest : GenericEntity
 	protected void BeginHouse(notnull array<AIAgent> enemies)
 	{
 		SLB_Squad garrison = m_Enemy.SLB_GetSquad();
-		garrison.m_bDebug = true;
+		garrison.m_bDebug = SLB_Debug.s_bOn;
 		garrison.SetGarrison(m_vHouse, true);
-		m_Group.SLB_GetSquad().m_bDebug = true;
+		m_Group.SLB_GetSquad().m_bDebug = SLB_Debug.s_bOn;
 		foreach (AIAgent enemy : enemies)
 			SCR_AIUtilityComponent.Cast(enemy.FindComponent(SCR_AIUtilityComponent)).SLB_GiveBrain();
 
@@ -384,7 +385,8 @@ class SLB_FightTest : GenericEntity
 		else
 			GetGame().GetCallqueue().CallLater(Brief, 8000);
 
-		GetGame().GetCallqueue().CallLater(LogNavmesh, 14000);
+		if (SLB_Debug.s_bOn)
+			GetGame().GetCallqueue().CallLater(LogNavmesh, 14000);
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -652,13 +654,180 @@ class SLB_FightTest : GenericEntity
 		editor.GetCamera().SetWorldTransform(transform);
 	}
 
+	protected static const string PLACES = "$profile:SLB_places.txt";
+	protected int m_iFrames;
+	protected float m_fFrames_s;
+	protected float m_fLongest_s;
+	protected int m_iTracesWas;
+	protected float m_fPhase_s;
+	protected int m_iOnFrames;
+	protected float m_fOn_s;
+	protected int m_iOffFrames;
+	protected float m_fOff_s;
+
+	//------------------------------------------------------------------------------------------------
+	//! The same for both kinds of AI: frames, shots and where the garrison stands
+	protected void BeginMeasure()
+	{
+		SLB_Debug.s_bPaused = false;
+		SetEventMask(EntityEvent.FRAME);
+		if (!SLB_Debug.s_bBaseGame)
+		{
+			FileHandle write = FileIO.OpenFile(PLACES, FileMode.WRITE);
+			if (!write)
+				return;
+
+			foreach (ChimeraCharacter enemy : m_aEnemies)
+			{
+				if (enemy)
+					write.WriteLine(enemy.GetOrigin().ToString(false));
+			}
+
+			write.Close();
+			return;
+		}
+
+		FileHandle read = FileIO.OpenFile(PLACES, FileMode.READ);
+		string line;
+		int next;
+		while (read && next < m_aEnemies.Count() && read.ReadLine(line) > 0)
+		{
+			vector transform[4];
+			m_aEnemies[next].GetWorldTransform(transform);
+			transform[3] = line.ToVector();
+			m_aEnemies[next].Teleport(transform);
+			next++;
+		}
+
+		if (read)
+			read.Close();
+
+		// Its patrol stops in the yard. These have to go for the house, too.
+		EntitySpawnParams params = new EntitySpawnParams();
+		params.TransformMode = ETransformMode.WORLD;
+		Math3D.MatrixIdentity4(params.Transform);
+		params.Transform[3] = m_vHouse;
+		AIWaypoint search = AIWaypoint.Cast(GetGame().SpawnEntityPrefab(Resource.Load("{B3E7B8DC2BAB8ACC}Prefabs/AI/Waypoints/AIWaypoint_SearchAndDestroy.et"), GetWorld(), params));
+		if (search)
+			m_Group.AddWaypoint(search);
+
+		Print(string.Format("[SLB BASE] AI of the base game, %1 of the garrison placed, waypoint %2", next, search));
+	}
+
+	//------------------------------------------------------------------------------------------------
+	override protected void EOnFrame(IEntity owner, float timeSlice)
+	{
+		m_iFrames++;
+		m_fFrames_s += timeSlice;
+		m_fLongest_s = Math.Max(m_fLongest_s, timeSlice);
+		if (!SLB_Debug.s_bAlternate)
+			return;
+
+		// The first moment after a change does not count, neither do single long frames
+		m_fPhase_s += timeSlice;
+		if (m_fPhase_s > 0.25 && timeSlice < 0.08)
+		{
+			if (SLB_Debug.s_bPaused)
+			{
+				m_iOffFrames++;
+				m_fOff_s += timeSlice;
+			}
+			else
+			{
+				m_iOnFrames++;
+				m_fOn_s += timeSlice;
+			}
+		}
+
+		if (m_fPhase_s > 1.5)
+		{
+			m_fPhase_s = 0;
+			SLB_Debug.s_bPaused = !SLB_Debug.s_bPaused;
+		}
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Microseconds for one of each
+	protected void LogSpeed()
+	{
+		ChimeraCharacter man = m_aCharacters[0];
+		vector eye = man.EyePosition();
+		const int N = 3000;
+		array<float> lengths = {1.5, 6, 25};
+		foreach (float length : lengths)
+		{
+			int start = System.GetTickCount();
+			for (int i = 0; i < N; i++)
+				SLB_Utils.IsLineClear(eye, eye + SLB_Utils.RotateY(vector.Forward, i * 7) * length, man);
+
+			Print(string.Format("[SLB SPEED] a look over %1 m: %2 us", length, System.GetTickCount(start) * 1000.0 / N));
+		}
+
+		int start = System.GetTickCount();
+		for (int i = 0; i < N; i++)
+			SLB_Utils.RotateY(vector.Forward, i * 7);
+
+		Print(string.Format("[SLB SPEED] a turned direction: %1 us", System.GetTickCount(start) * 1000.0 / N));
+		start = System.GetTickCount();
+		for (int i = 0; i < N; i++)
+			new TraceParam();
+
+		Print(string.Format("[SLB SPEED] a new TraceParam: %1 us", System.GetTickCount(start) * 1000.0 / N));
+		start = System.GetTickCount();
+		for (int i = 0; i < N; i++)
+			SLB_Utils.GetTime();
+
+		Print(string.Format("[SLB SPEED] the clock: %1 us", System.GetTickCount(start) * 1000.0 / N));
+		start = System.GetTickCount();
+		for (int i = 0; i < N; i++)
+			SLB_Utils.IsAlive(man);
+
+		Print(string.Format("[SLB SPEED] is he alive: %1 us", System.GetTickCount(start) * 1000.0 / N));
+		start = System.GetTickCount();
+		for (int i = 0; i < N; i++)
+			SLB_Perf.Stop("speed", SLB_Perf.Start());
+
+		Print(string.Format("[SLB SPEED] measuring a part: %1 us", System.GetTickCount(start) * 1000.0 / N));
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected void LogFrames()
+	{
+		if (m_iFrames == 0)
+			return;
+
+		vector camera[4];
+		GetWorld().GetCurrentCamera(camera);
+		int traces = SLB_Utils.GetTraceCount();
+		Print(string.Format("[SLB FPS] %1 s: %2 fps, longest frame %3 ms, %4 traces/s, camera %5 looks %6", m_iSecond, Math.Round(m_iFrames / m_fFrames_s), Math.Round(m_fLongest_s * 1000), Math.Round((traces - m_iTracesWas) / m_fFrames_s), camera[3], camera[2]));
+		if (m_iOnFrames > 0 && m_iOffFrames > 0 && m_iSecond % 20 > 14)
+		{
+			Print(string.Format("[SLB COST] up to %1 s: a frame takes %2 ms with the thinking, %3 ms without", m_iSecond, 1000 * m_fOn_s / m_iOnFrames, 1000 * m_fOff_s / m_iOffFrames));
+			m_iOnFrames = 0;
+			m_fOn_s = 0;
+			m_iOffFrames = 0;
+			m_fOff_s = 0;
+		}
+
+		m_iFrames = 0;
+		m_fFrames_s = 0;
+		m_fLongest_s = 0;
+		m_iTracesWas = traces;
+	}
+
 	//------------------------------------------------------------------------------------------------
 	protected void Step()
 	{
+		if ((m_iSecond + 1) % 5 == 0)
+			LogFrames();
+
 		RemoveLate(m_Group);
 		RemoveLate(m_Enemy);
 		m_iSecond++;
-		SLB_Perf.s_bOn = true;
+		SLB_Perf.s_bOn = SLB_Debug.s_bOn || SLB_Debug.s_bTimes;
+		if (SLB_Debug.s_bTimes && m_iSecond == 6)
+			LogSpeed();
+
 		if (m_iSecond % 5 == 0)
 		{
 			int traces = SLB_Utils.GetTraceCount();
@@ -666,7 +835,7 @@ class SLB_FightTest : GenericEntity
 			m_iTraces = traces;
 		}
 
-		if (m_vHouse != vector.Zero && m_sPatrol == "")
+		if (SLB_Debug.s_bOn && m_vHouse != vector.Zero && m_sPatrol == "")
 			LogHouse();
 
 		int alive;
@@ -677,7 +846,8 @@ class SLB_FightTest : GenericEntity
 				continue;
 
 			enemies++;
-			LogEnemy(enemy);
+			if (SLB_Debug.s_bOn)
+				LogEnemy(enemy);
 		}
 
 		foreach (int i, ChimeraCharacter man : m_aCharacters)
@@ -686,6 +856,9 @@ class SLB_FightTest : GenericEntity
 				continue;
 
 			alive++;
+			if (!SLB_Debug.s_bOn)
+				continue;
+
 			int seen;
 			float nearest = float.MAX;
 			vector me = man.GetOrigin();
@@ -736,9 +909,15 @@ class SLB_FightTest : GenericEntity
 
 		if (alive > 0 && enemies > 0)
 		{
-			if (m_iSecond - 30 * (m_iSecond / 30) == 0)
+			if (SLB_Debug.s_bOn && m_iSecond % 30 == 0)
 				Print(string.Format("[SLB MAP] last visible spot on the way: found %1, none %2", SLB_Brain.m_iDangerFound, SLB_Brain.m_iDangerNone));
+
+			if (SLB_Debug.s_bOn || m_iSecond % 5 == 0)
 				Print(string.Format("[SLB FIGHT] %1 score after %2 s: men %3 of %4, enemies %5 of %6", GetName(), m_iSecond, alive, m_iMen, enemies, m_iEnemies));
+
+			if (m_iSecond % 20 == 0)
+				Print(string.Format("[SLB COUNT] friendly hits %1, looks while firing %2, let go %3, throws %4 (failed %5), up a floor %6 (failed %7)", SLB_Debug.s_iFriendlyHits, SLB_Gun.s_iGuardLooks, SLB_Gun.s_iGuardStops, SLB_Debug.s_iThrows, SLB_Debug.s_iThrowsFailed, SLB_Debug.s_iThrowsUp, SLB_Debug.s_iThrowsUpFailed));
+
 			return;
 		}
 

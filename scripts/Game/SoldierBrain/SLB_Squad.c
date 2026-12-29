@@ -625,6 +625,64 @@ class SLB_Squad : Managed
 	}
 
 	//------------------------------------------------------------------------------------------------
+	bool HasMan(notnull IEntity man)
+	{
+		foreach (SLB_Brain member : m_aMembers)
+		{
+			if (member && member.GetEntity() == man)
+				return true;
+		}
+
+		return false;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Players and other groups of the same side
+	bool IsOutsiderNear(vector target)
+	{
+		foreach (SLB_Brain member : m_aMembers)
+		{
+			if (member && member.IsFit())
+				return member.GetGun().IsOutsiderNear(target);
+		}
+
+		return false;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Somebody stands outside right below a window: what misses it falls on him
+	bool IsMateBelow(vector window, notnull SLB_Brain thrower)
+	{
+		foreach (SLB_Brain mate : m_aMembers)
+		{
+			if (!mate || mate == thrower || !mate.IsFit())
+				continue;
+
+			vector body = mate.GetPosition();
+			if (window[1] - body[1] > 1.6 && vector.DistanceXZ(body, window) < 6 && !SLB_Utils.IsIndoors(body))
+				return true;
+		}
+
+		return false;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Did one of his mates get into the open right where it will come down?
+	bool IsMateInBlast(vector target, notnull SLB_Brain thrower)
+	{
+		foreach (SLB_Brain mate : m_aMembers)
+		{
+			if (!mate || mate == thrower || !mate.IsFit() || vector.Distance(mate.GetPosition(), target) > 4)
+				continue;
+
+			if (SLB_Utils.IsLineClear(mate.GetPosition() + "0 1 0", target + "0 0.3 0", mate.GetEntity()))
+				return true;
+		}
+
+		return false;
+	}
+
+	//------------------------------------------------------------------------------------------------
 	bool IsGrenadeSafe(vector target, notnull array<SLB_Brain> except)
 	{
 		foreach (SLB_Brain soldier : m_aMembers)
@@ -636,7 +694,7 @@ class SLB_Squad : Managed
 				return false;
 		}
 
-		return true;
+		return !IsOutsiderNear(target);
 	}
 
 	protected ref array<SLB_Brain> m_aAtWindows = {};
@@ -757,7 +815,7 @@ class SLB_Squad : Managed
 		else if (urgent)
 			next -= GRENADE_INTERVAL_MS - AFTER_LOSS_MS;
 
-		if (time < next || IsWoundedNear(target))
+		if (time < next || IsWoundedNear(target) || IsOutsiderNear(target))
 			return false;
 
 		// One is on its way there already, or somebody is going in there
@@ -860,12 +918,33 @@ class SLB_Squad : Managed
 
 	//------------------------------------------------------------------------------------------------
 	protected bool m_bHomeLogged;
+	protected bool m_bHomeKnown;
 
+	//------------------------------------------------------------------------------------------------
+	protected bool HaveAllStarted()
+	{
+		foreach (SLB_Brain soldier : m_aMembers)
+		{
+			if (soldier && !m_aStarted.Contains(soldier))
+				return false;
+		}
+
+		return true;
+	}
+
+	//------------------------------------------------------------------------------------------------
 	//! A garrison is already in its house when the mission begins, windows and doors first, spread over the floors
 	protected void UpdateStartInside()
 	{
 		if (!m_bStartInside || m_aBuildings.IsEmpty())
 			return;
+
+		// Everybody has his place since long ago
+		if (m_bHomeKnown && HaveAllStarted())
+		{
+			ForgetOldStarts();
+			return;
+		}
 
 		// Sandbags or a post outside are known at once, the house they are meant to hold takes a moment
 		SLB_PostSet home;
@@ -880,7 +959,10 @@ class SLB_Squad : Managed
 
 		ForgetOldStarts();
 		if (home)
+		{
 			SLB_Holes.Get(home);	// Now, not in the first firefight
+			m_bHomeKnown = true;
+		}
 
 		if (!m_bHomeLogged)
 		{
@@ -888,7 +970,7 @@ class SLB_Squad : Managed
 			foreach (SLB_PostSet building : m_aBuildings)
 			{
 				if (building && building.m_Entity)
-					Print(string.Format("[SLB HOME] %1, ready %2, %3 posts, %4 places, home %5", building.m_Entity.GetPrefabData().GetPrefabName(), building.m_bReady, building.m_aPosts.Count(), building.m_aPlaces.Count(), building == home));
+					SLB_Debug.Say(string.Format("[SLB HOME] %1, ready %2, %3 posts, %4 places, home %5", building.m_Entity.GetPrefabData().GetPrefabName(), building.m_bReady, building.m_aPosts.Count(), building.m_aPlaces.Count(), building == home));
 			}
 		}
 
@@ -1096,8 +1178,11 @@ class SLB_Squad : Managed
 				SLB_Contact known;
 				foreach (SLB_Contact candidate : m_aContacts)
 				{
-					if (candidate.m_Enemy == contact.m_Enemy)
-						known = candidate;
+					if (candidate.m_Enemy != contact.m_Enemy)
+						continue;
+
+					known = candidate;
+					break;
 				}
 
 				if (!known)
@@ -1228,6 +1313,22 @@ class SLB_Squad : Managed
 	}
 
 	//------------------------------------------------------------------------------------------------
+	//! Between two updates of the team nobody has taken the fallen off the list yet
+	protected bool AreAllFit()
+	{
+		foreach (SLB_Brain member : m_aMembers)
+		{
+			if (!member || !member.IsFit())
+				return false;
+		}
+
+		return !m_aMembers.IsEmpty();
+	}
+
+	protected float m_fNextHurry_ms;
+	protected static const float HURRY_MS = 50;
+
+	//------------------------------------------------------------------------------------------------
 	//! Called by every member, does its work once per interval
 	void Update(float time)
 	{
@@ -1236,6 +1337,12 @@ class SLB_Squad : Managed
 			SLB_PostRegistry.Update(this);
 
 		SLB_Perf.Stop("  posts", posts);
+
+		if (time <= m_fNextTeam_ms && time > m_fNextHurry_ms && m_CloseCombat && m_CloseCombat.m_bHurry && !m_FallBack && AreAllFit())
+		{
+			m_fNextHurry_ms = time + HURRY_MS;
+			m_CloseCombat.Update(time);
+		}
 
 		if (time > m_fNextTeam_ms)
 		{
@@ -1285,7 +1392,9 @@ class SLB_Squad : Managed
 
 			measure = SLB_Perf.Start();
 			m_CloseCombat.Update(time);
-			SLB_Perf.Stop("  close combat " + typename.EnumToString(SLB_EBreachPhase, m_CloseCombat.GetPhase()), measure);
+			if (SLB_Perf.s_bOn)
+				SLB_Perf.Stop("  close combat " + typename.EnumToString(SLB_EBreachPhase, m_CloseCombat.GetPhase()), measure);
+
 			measure = SLB_Perf.Start();
 			GetSupply().Update(time);
 			SLB_Perf.Stop("  supply", measure);
@@ -1328,15 +1437,18 @@ class SLB_Squad : Managed
 		array<SLB_Brain> mates = {};
 		foreach (SLB_Brain speaker : m_aMembers)
 		{
-			GetMates(speaker, VOICE_DISTANCE, mates);
-			if (mates.IsEmpty())
-				continue;
-
+			bool asked;
 			foreach (SLB_Contact contact : speaker.GetKnowledge().m_aContacts)
 			{
 				// Only what he saw himself. Everybody hears the shots on his own.
 				if (!contact.m_Enemy || contact.GetSeenAge() > SHARE_AGE_S || contact.m_bTold)
 					continue;
+
+				if (!asked)
+				{
+					asked = true;
+					GetMates(speaker, VOICE_DISTANCE, mates);
+				}
 
 				foreach (SLB_Brain mate : mates)
 					mate.GetKnowledge().OnTold(contact);
@@ -1376,11 +1488,10 @@ class SLB_Squad : Managed
 		if (IsCovering(me))
 			return true;
 
-		array<SLB_Brain> mates = {};
-		GetMates(me, COVER_DISTANCE, mates);
-		foreach (SLB_Brain mate : mates)
+		// Asked in every frame: no list for it, and the cheapest question first
+		foreach (SLB_Brain mate : m_aMembers)
 		{
-			if (mate.IsMovingUp())
+			if (mate && mate != me && mate.IsMovingUp() && mate.IsFit() && vector.Distance(mate.GetPosition(), me.GetPosition()) < COVER_DISTANCE)
 				return true;
 		}
 

@@ -63,6 +63,7 @@ class SLB_Gun : Managed
 		m_Utility = utility;
 		m_Controller = controller;
 		m_Self = utility.m_OwnerEntity;
+		controller.m_SLB_Gun = this;
 	}
 
 	protected IEntity m_Held;
@@ -342,7 +343,24 @@ class SLB_Gun : Managed
 			return;
 		}
 
-		m_Brain.GetBody().AimAt(KeepDirection(m_Brain.ToOpening(position)));
+		m_vWanted = m_Brain.ToOpening(position);
+		m_fWanted_ms = SLB_Utils.GetTime();
+		m_Brain.GetBody().AimAt(KeepDirection(m_vWanted));
+		m_Brain.GetBody().m_bFire = false;
+	}
+
+	vector m_vWanted;				//!< Where his decision wants him to look, before anything else is put in its place
+	float m_fWanted_ms = -1;
+
+	//------------------------------------------------------------------------------------------------
+	//! In place of what his decision has just asked for. The other one is not remembered, or he would look
+	//! from one to the other and back.
+	void WatchInstead(vector position)
+	{
+		m_vWatchDirection = SLB_Utils.DirectionXZ(m_Self.GetOrigin(), position);
+		m_fWatch_ms = SLB_Utils.GetTime();
+		m_fTurnWanted_ms = 0;
+		m_Brain.GetBody().AimAt(position);
 		m_Brain.GetBody().m_bFire = false;
 	}
 
@@ -399,7 +417,11 @@ class SLB_Gun : Managed
 	//------------------------------------------------------------------------------------------------
 	bool PreFire(SLB_Contact contact, float distanceMax = PRE_FIRE_DISTANCE)
 	{
+		// The pause between two bursts: nothing else can change the answer
 		float time = SLB_Utils.GetTime();
+		if (time > m_fPreFireEnd_ms && time < m_fNextPreFire_ms)
+			return false;
+
 		if (!contact || contact.m_bVisible || contact.GetAge() > PRE_FIRE_AGE_S || !HasAmmoToSpare() || contact.m_fRadius > 8)
 			return false;
 
@@ -409,9 +431,6 @@ class SLB_Gun : Managed
 
 		if (time > m_fPreFireEnd_ms)
 		{
-			if (time < m_fNextPreFire_ms)
-				return false;
-
 			// One after the other: every edge where he could step out, not always the same spot
 			vector watch = m_Brain.GetWatchPoint(contact);
 			array<vector> places = {};
@@ -421,7 +440,7 @@ class SLB_Gun : Managed
 			vector barrel = SLB_Utils.DirectionXZ(vector.Zero, m_Self.VectorToParent(vector.Forward));
 			for (int i = places.Count() - 1; i >= 0; i--)
 			{
-				if (vector.Dot(SLB_Utils.DirectionXZ(me, places[i]), barrel) < 0.5 && places.Count() > 1)
+				if ((vector.Dot(SLB_Utils.DirectionXZ(me, places[i]), barrel) < 0.5 && places.Count() > 1) || m_Brain.IsAtBack(contact.m_vPosition, places[i]))
 					places.RemoveOrdered(i);
 			}
 
@@ -604,14 +623,14 @@ class SLB_Gun : Managed
 	bool PreFireAt(SLB_Contact contact, vector position)
 	{
 		float time = SLB_Utils.GetTime();
+		if (time > m_fPreFireEnd_ms && time < m_fNextPreFire_ms)
+			return false;
+
 		if (!contact || contact.m_bVisible || contact.GetAge() > PRE_FIRE_AGE_S || !HasAmmoToSpare() || vector.Distance(contact.m_vPosition, position) > 5)
 			return false;
 
 		if (time > m_fPreFireEnd_ms)
 		{
-			if (time < m_fNextPreFire_ms)
-				return false;
-
 			m_vPreFire = position;
 			m_fPreFireEnd_ms = time + PRE_FIRE_MS;
 			m_fNextPreFire_ms = m_fPreFireEnd_ms + PRE_FIRE_PAUSE_MS;
@@ -748,7 +767,21 @@ class SLB_Gun : Managed
 		m_fLastDrift_ms = time;
 		SLB_Contact seen = m_Brain.GetMain();
 		if (!(seen && seen.m_bVisible))
-			position = m_Brain.ToOpening(position);
+		{
+			vector opening = m_Brain.ToOpening(position);
+
+			// The way to him begins at his back: he may look there, but no shot at a guess behind him
+			if (guess && m_Brain.IsAtBack(position, opening))
+			{
+				m_fPreFireEnd_ms = 0;
+				m_sWait = "the opening is behind him";
+				body.AimAt(KeepDirection(opening));
+				body.m_bFire = false;
+				return;
+			}
+
+			position = opening;
+		}
 
 		body.AimAt(position + m_vError);
 		if (time < m_fBurstEnd_ms)
@@ -800,6 +833,8 @@ class SLB_Gun : Managed
 	}
 
 	protected float m_fForce_ms;
+	protected static const float BLIND_CLEAR = 6;	//!< So far blind rounds have to fly at least, or most of the way to the target [m]
+	float m_fBlindMiss;								//!< Where the last blind rounds came down, from the target [m]
 	protected static const float CRAZY = 20;
 	protected float m_fShoot_ms;
 	protected float m_fNextRoom_ms;
@@ -835,7 +870,155 @@ class SLB_Gun : Managed
 
 
 	//------------------------------------------------------------------------------------------------
+	//! The look before he pulls the trigger. It comes only 5 to 25 times a second, in between MayKeepFiring looks after it.
 	protected bool MayFire(bool blind)
+	{
+		// Let go since the last look: off for this whole tick, so that the fire node starts again
+		float time = SLB_Utils.GetTime();
+		if (m_bLetGo)
+		{
+			m_bLetGo = false;
+			m_fLetGo_ms = time;
+		}
+
+		if (time == m_fLetGo_ms)
+		{
+			m_sWait = m_sLetGo;
+			return false;
+		}
+
+		if (!CheckFire(blind))
+			return false;
+
+		vector muzzle[4];
+		if (!m_Controller.GetWeaponManagerComponent().GetCurrentMuzzleTransform(muzzle))
+			return false;
+
+		CollectNear(muzzle[3], muzzle[2], time);
+		m_fWorstTurn = Math.Min(180, GetAngle(muzzle[2], m_Brain.GetBody().m_vAim - muzzle[3]) + TURN_SPARE);
+		return true;
+	}
+
+	protected ref array<ChimeraCharacter> m_aNear = {};		//!< Who could get into the line before the next look
+	protected ref array<float> m_aWallEnds = {};			//!< So long a wall in front of that one counts [ms]
+	protected float m_fNear_ms = -100000;
+	protected float m_fWorstTurn = 180;		//!< Further off the aim the barrel was not checked for anything [deg]
+	protected bool m_bLetGo;
+	protected float m_fLetGo_ms = -1;
+	protected string m_sLetGo;
+	float m_fGuard_ms = -100000;			//!< Last look in a frame, for the log
+	static int s_iGuardLooks;				//!< For tests: does the game ask at all, and how often did he let go
+	static int s_iGuardStops;
+	protected static const float NEAR_MS = 250;
+	protected static const float TURN_SPARE = 12;
+	protected static const float GUARD_AHEAD_S = 0.08;
+	protected static const float WALL_MS = 120;
+
+	//------------------------------------------------------------------------------------------------
+	protected static float GetAngle(vector a, vector b)
+	{
+		if (a.LengthSq() < 0.0001 || b.LengthSq() < 0.0001)
+			return 180;
+
+		return Math.Acos(Math.Clamp(vector.Dot(a.Normalized(), b.Normalized()), -1, 1)) * Math.RAD2DEG;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected void CollectNear(vector from, vector direction, float time)
+	{
+		// The barrel has not moved since the last call in this tick
+		if (time == m_fNear_ms)
+			return;
+
+		m_fNear_ms = time;
+		UpdateFriends(time);
+		m_aNear.Clear();
+		m_aWallEnds.Clear();
+		foreach (ChimeraCharacter friend : m_aFriends)
+		{
+			if (!friend)
+				continue;
+
+			vector offset = friend.GetOrigin() - from;
+			float along = vector.Dot(offset, direction);
+			if (offset.Length() > 4 && (along < 0 || (offset - direction * along).Length() > 3 + 0.08 * along))
+				continue;
+
+			m_aNear.Insert(friend);
+			m_aWallEnds.Insert(0);
+		}
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! In every frame in which the trigger is pulled: only those near the line, hardly ever a trace.
+	//! \return false when he has to let go right now
+	bool MayKeepFiring()
+	{
+		if (!m_Brain || !m_Self || m_Controller.IsPlayerControlled() || m_Brain.IsMounted() || m_Brain.IsThrowing())
+			return true;
+
+		vector muzzle[4];
+		if (!m_Controller.GetWeaponManagerComponent() || !m_Controller.GetWeaponManagerComponent().GetCurrentMuzzleTransform(muzzle))
+			return true;
+
+		float time = SLB_Utils.GetTime();
+		s_iGuardLooks++;
+		m_fGuard_ms = time;
+		SLB_Body body = m_Brain.GetBody();
+
+		// Asleep the base game aims and fires, nobody knows at what
+		float distance = 0;
+		if (!m_Brain.IsAsleep())
+		{
+			// His last look said no, and the rest of the burst belongs to that as well
+			if (!body.m_bFire || !body.m_bAim)
+			{
+				s_iGuardStops++;
+				return false;
+			}
+
+			vector aim = body.m_vAim - muzzle[3];
+			distance = aim.Length();
+			if (distance > 0.5 && GetAngle(muzzle[2], aim) > m_fWorstTurn)
+				return LetGo("the barrel has left the target");
+		}
+
+		if (time - m_fNear_ms > NEAR_MS)
+			CollectNear(muzzle[3], muzzle[2], time);
+
+		foreach (int i, ChimeraCharacter friend : m_aNear)
+		{
+			if (!friend || !friend.GetCharacterController() || friend.GetCharacterController().GetLifeState() == ECharacterLifeState.DEAD || time < m_aWallEnds[i])
+				continue;
+
+			m_bWallBetween = false;
+			if (IsInLine(friend, muzzle[3], muzzle[2], distance, 0, GUARD_AHEAD_S))
+			{
+				m_fFriend_ms = time;
+				return LetGo("friend stepped in the way");
+			}
+
+			// A wall does not go away from one frame to the next
+			if (m_bWallBetween)
+				m_aWallEnds[i] = time + WALL_MS;
+		}
+
+		return true;
+	}
+
+	protected bool m_bWallBetween;		//!< Somebody was in the line, but behind a wall
+
+	//------------------------------------------------------------------------------------------------
+	protected bool LetGo(string why)
+	{
+		m_bLetGo = true;
+		m_sLetGo = why;
+		s_iGuardStops++;
+		return false;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected bool CheckFire(bool blind)
 	{
 		SLB_Body body = m_Brain.GetBody();
 		m_sWait = "";
@@ -853,6 +1036,8 @@ class SLB_Gun : Managed
 		if (!m_Controller.GetWeaponManagerComponent().GetCurrentMuzzleTransform(muzzle))
 			return false;
 
+		// Before anything can end the look: with a gap in it nobody knows how fast the barrel turns
+		NoteBarrel(muzzle[2]);
 		vector aim = body.m_vAim - muzzle[3];
 		float distance = aim.Length();
 		if (distance < 0.5)
@@ -871,8 +1056,25 @@ class SLB_Gun : Managed
 
 		if (miss * distance > tolerance || vector.Dot(muzzle[2], aim) < 0)
 		{
-			m_sWait = string.Format("aim is %1 m off, barrel up %2, wall %3", miss * distance, muzzle[2][1], m_Controller.GetObstructionAlpha());
+			m_sWait = "aim is off";
+			if (m_Brain.m_bDebug || SLB_Debug.s_bOn)
+				m_sWait = string.Format("aim is %1 m off, barrel up %2, wall %3", miss * distance, muzzle[2][1], m_Controller.GetObstructionAlpha());
+
 			return false;
+		}
+
+		// Blind fire is for where they are, not for the floor or the rail in front of him
+		if (blind)
+		{
+			float reach = Math.Min(BLIND_CLEAR, 0.75 * distance);
+			if (!SLB_Utils.IsLineClear(muzzle[3], muzzle[3] + muzzle[2] * reach, m_Self))
+			{
+				m_sWait = "blind it would only hit something right in front of him";
+				return false;
+			}
+
+			float clear = SLB_Utils.GetClearDistance(muzzle[3], muzzle[2], distance + 2, m_Self);
+			m_fBlindMiss = vector.Distance(muzzle[3] + muzzle[2] * clear, body.m_vAim);
 		}
 
 		// Nothing else helped, so he fires anyway
@@ -921,58 +1123,90 @@ class SLB_Gun : Managed
 		if (!me)
 			return;
 
-		array<IEntity> people = {};
-		array<AIAgent> agents = {};
-		GetGame().GetAIWorld().GetAIAgents(agents);
-		foreach (AIAgent agent : agents)
-		{
-			if (agent)
-				people.Insert(agent.GetControlledEntity());
-		}
-
 		if (m_Brain.GetSquad())
 		{
 			foreach (SLB_Brain mate : m_Brain.GetSquad().GetSoldiers())
 			{
 				if (mate)
-					people.Insert(mate.GetEntity());
+					AddFriend(ChimeraCharacter.Cast(mate.GetEntity()), me);
 			}
+		}
+
+		UpdatePeople(time);
+		foreach (ChimeraCharacter person : s_aPeople)
+			AddFriend(person, me);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! The cheap questions first
+	protected void AddFriend(ChimeraCharacter friend, notnull SCR_ChimeraAIAgent me)
+	{
+		if (!friend || friend == m_Self || vector.Distance(friend.GetOrigin(), m_Self.GetOrigin()) > FRIEND_DISTANCE || m_aFriends.Contains(friend) || me.IsEnemy(friend))
+			return;
+
+		m_aFriends.Insert(friend);
+	}
+
+	protected static ref array<ChimeraCharacter> s_aPeople = {};	//!< Everybody in the world, collected once for all men
+	protected static float s_fPeople_ms = -100000;
+	protected static const float PEOPLE_MS = 250;
+
+	//------------------------------------------------------------------------------------------------
+	static void UpdatePeople(float time)
+	{
+		// The clock starts again with every game
+		if (time >= s_fPeople_ms && time - s_fPeople_ms < PEOPLE_MS)
+			return;
+
+		if (time < s_fPeople_ms || s_mTracks.Count() > TRACKS_MAX)
+			s_mTracks.Clear();
+
+		s_fPeople_ms = time;
+
+		// Whoever is knocked out may be no agent any more, but he still lies there
+		array<ChimeraCharacter> wounded = {};
+		foreach (ChimeraCharacter before : s_aPeople)
+		{
+			if (before && before.GetCharacterController() && before.GetCharacterController().GetLifeState() == ECharacterLifeState.INCAPACITATED)
+				wounded.Insert(before);
+		}
+
+		s_aPeople.Clear();
+		array<AIAgent> agents = {};
+		GetGame().GetAIWorld().GetAIAgents(agents);
+		foreach (AIAgent agent : agents)
+		{
+			if (!agent)
+				continue;
+
+			ChimeraCharacter soldier = ChimeraCharacter.Cast(agent.GetControlledEntity());
+			if (soldier)
+				s_aPeople.Insert(soldier);
 		}
 
 		array<int> players = {};
 		GetGame().GetPlayerManager().GetPlayers(players);
 		foreach (int player : players)
 		{
-			people.Insert(GetGame().GetPlayerManager().GetPlayerControlledEntity(player));
+			ChimeraCharacter man = ChimeraCharacter.Cast(GetGame().GetPlayerManager().GetPlayerControlledEntity(player));
+			if (man)
+				s_aPeople.Insert(man);
 		}
 
-		foreach (IEntity person : people)
+		foreach (ChimeraCharacter lies : wounded)
 		{
-			ChimeraCharacter friend = ChimeraCharacter.Cast(person);
-			if (!friend || friend == m_Self || m_aFriends.Contains(friend) || me.IsEnemy(friend) || vector.Distance(friend.GetOrigin(), m_Self.GetOrigin()) > FRIEND_DISTANCE)
-				continue;
-
-			m_aFriends.Insert(friend);
+			if (!s_aPeople.Contains(lies))
+				s_aPeople.Insert(lies);
 		}
+
+		foreach (ChimeraCharacter person : s_aPeople)
+			GetFriendSpeed(person);
 	}
 
 	//------------------------------------------------------------------------------------------------
 	//! From the feet to the top of the head, where he is and where he will be in a moment
 	protected bool IsFriendInLine(vector from, vector direction, float distance)
 	{
-		// Where the barrel will point a moment later, while he turns
-		float now = SLB_Utils.GetTime();
-		float passed = now - m_fBarrel_ms;
-		vector ahead_direction = direction;
-		if (passed > 5 && passed < 400)
-			ahead_direction = (direction + (direction - m_vBarrel) * Math.Min(TURN_AHEAD_MS / passed, 2)).Normalized();
-
-		if (passed > 5)
-		{
-			m_vBarrel = direction;
-			m_fBarrel_ms = now;
-		}
-
 		// At somebody he does not see he only fires with room to spare
 		float spare = 0;
 		SLB_Contact target = m_Brain.GetMain();
@@ -983,7 +1217,40 @@ class SLB_Gun : Managed
 		if (IsMachineGun())
 			spare += SPARE_BURST;
 
-		return IsAnyFriendInLine(from, direction, distance, spare) || (ahead_direction != direction && IsAnyFriendInLine(from, ahead_direction, distance, spare));
+		if (IsAnyFriendInLine(from, direction, distance, spare))
+			return true;
+
+		// Where the barrel will point a moment later, while he turns
+		float turn = vector.Dot(direction, m_vBarrelAhead);
+		if (turn > 0.99999)
+			return false;
+
+		if (IsAnyFriendInLine(from, m_vBarrelAhead, distance, spare))
+			return true;
+
+		// And what it sweeps over on the way there
+		return turn < 0.99 && IsAnyFriendInLine(from, (direction + m_vBarrelAhead).Normalized(), distance, spare);
+	}
+
+	protected vector m_vBarrelAhead;	//!< Where it will point in a moment
+
+	//------------------------------------------------------------------------------------------------
+	//! On every look along the barrel, also when he does not fire
+	protected void NoteBarrel(vector direction)
+	{
+		float now = SLB_Utils.GetTime();
+		float passed = now - m_fBarrel_ms;
+
+		// Asked twice in the same tick
+		if (passed <= 5)
+			return;
+
+		m_vBarrelAhead = direction;
+		if (passed < 400)
+			m_vBarrelAhead = (direction + (direction - m_vBarrel) * Math.Min(TURN_AHEAD_MS / passed, 2)).Normalized();
+
+		m_vBarrel = direction;
+		m_fBarrel_ms = now;
 	}
 
 	protected static const float TURN_AHEAD_MS = 150;
@@ -996,17 +1263,18 @@ class SLB_Gun : Managed
 	protected float m_fBarrel_ms;
 
 	//------------------------------------------------------------------------------------------------
-	//! From where he was a moment ago, in the world and not relative to himself
-	protected vector GetFriendSpeed(notnull ChimeraCharacter friend)
+	//! From where he was a moment ago, in the world and not relative to himself. Everybody in the world is looked at
+	//! all the time, so it is known before the first shot.
+	protected static vector GetFriendSpeed(notnull ChimeraCharacter friend)
 	{
-		SLB_FriendTrack track = m_mTracks.Get(friend);
+		SLB_FriendTrack track = s_mTracks.Get(friend);
 		float time = SLB_Utils.GetTime();
 		if (!track)
 		{
 			track = new SLB_FriendTrack();
 			track.m_vPosition = friend.GetOrigin();
 			track.m_fTime_ms = time;
-			m_mTracks.Insert(friend, track);
+			s_mTracks.Insert(friend, track);
 			return vector.Zero;
 		}
 
@@ -1024,7 +1292,34 @@ class SLB_Gun : Managed
 		return track.m_vSpeed;
 	}
 
-	protected ref map<IEntity, ref SLB_FriendTrack> m_mTracks = new map<IEntity, ref SLB_FriendTrack>();
+	protected static ref map<IEntity, ref SLB_FriendTrack> s_mTracks = new map<IEntity, ref SLB_FriendTrack>();
+	protected static const int TRACKS_MAX = 400;
+
+	//------------------------------------------------------------------------------------------------
+	//! Players and men of other groups get no word from the thrower's group, so there has to be more room for them
+	bool IsOutsiderNear(vector target)
+	{
+		UpdateFriends(SLB_Utils.GetTime());
+		foreach (ChimeraCharacter friend : m_aFriends)
+		{
+			if (!friend || vector.Distance(friend.GetOrigin(), target) > OUTSIDER_DISTANCE)
+				continue;
+
+			if (!friend.GetCharacterController() || friend.GetCharacterController().GetLifeState() == ECharacterLifeState.DEAD)
+				continue;
+
+			if (m_Brain.GetSquad() && m_Brain.GetSquad().HasMan(friend))
+				continue;
+
+			// A wall in between takes the splinters
+			if (SLB_Utils.IsLineClear(friend.GetOrigin() + "0 1 0", target + "0 0.3 0", friend) || SLB_Utils.IsLineClear(friend.GetOrigin() + "0 0.4 0", target + "0 0.3 0", friend))
+				return true;
+		}
+
+		return false;
+	}
+
+	protected static const float OUTSIDER_DISTANCE = 8;
 
 	//------------------------------------------------------------------------------------------------
 	//! For choosing where to look: is a friend standing there?
@@ -1039,7 +1334,11 @@ class SLB_Gun : Managed
 			if (!friend)
 				continue;
 
+			// Somebody on the floor above or below is not in the way
 			vector offset = friend.GetOrigin() - eye;
+			if (Math.AbsFloat(offset[1] + 1.3) > 2)
+				continue;
+
 			offset[1] = 0;
 			if (offset.Length() < 10 && vector.Dot(offset.Normalized(), direction) > 0.94)
 				return true;
@@ -1059,73 +1358,128 @@ class SLB_Gun : Managed
 			if (!friend || !friend.GetCharacterController() || friend.GetCharacterController().GetLifeState() == ECharacterLifeState.DEAD)
 				continue;
 
-			// Nowhere near the line, without looking any closer
-			vector feet = friend.GetOrigin();
-			vector rough = feet - from;
-			float along = vector.Dot(rough, direction);
-			if (rough.Length() > 6 && (along < 0 || (rough - direction * along).Length() > 5))
-				continue;
-
-			vector body = friend.EyePosition() + "0 0.15 0" - feet;
-
-			// Within arm's length one step puts him in front of the barrel
-			vector beside = feet - from;
-			beside[1] = 0;
-			vector level = direction;
-			level[1] = 0;
-
-			// Held out at arm's length the weapon swings about: nobody may stand right beside its muzzle
-			if (m_Brain.GetBody().m_ePose != SLB_EArmPose.NONE && beside.Length() < MUZZLE_ROOM && Math.AbsFloat(from[1] - feet[1] - 1) < 1.3)
+			if (IsInLine(friend, from, direction, distance, spare, FRIEND_AHEAD_S))
 				return true;
-
-			if (beside.Length() < CLOSE_FRIEND && level.Length() > 0.2 && Math.AbsFloat(from[1] - feet[1] - 1) < 1.3 && vector.Dot(beside.Normalized(), level.Normalized()) > CLOSE_FRIEND_DOT)
-				return true;
-
-			// Lying down his arms and legs reach further than his middle
-			float lying = 0;
-			if (friend.GetCharacterController().GetLifeState() != ECharacterLifeState.ALIVE)
-				lying = 0.35;
-
-			vector step = GetFriendSpeed(friend) * FRIEND_AHEAD_S;
-			float last = 0;
-			if (step.Length() > 0.1)
-				last = 2;
-
-			for (float later = 0; later <= last; later += 1)
-			{
-				for (int part = 0; part <= 4; part++)
-				{
-					vector offset = feet + step * later + body * (part * 0.25) - from;
-					float ahead = vector.Dot(offset, direction);
-					if (ahead < -BARREL_LENGTH || ahead > FRIEND_DISTANCE)
-						continue;
-
-					// Right beside the barrel he stands in it with one step
-					float width = FRIEND_WIDTH_BESIDE;
-					// A guess far away: his rounds land all around it
-					float widest = FRIEND_WIDTH_FAR;
-					if (spare > 0)
-						widest = FRIEND_WIDTH_GUESS;
-
-					if (ahead > 0)
-						width = Math.Min(widest, FRIEND_WIDTH_NEAR + 0.035 * ahead) + spare * Math.Min(1, ahead);
-
-					width += lying;
-
-					if ((offset - direction * ahead).Length() > width)
-						continue;
-
-					// Behind the target a wall may stop it, a miss does not stop by itself
-					float start = distance + 0.6;
-					if (ahead > start + 1 && !SLB_Utils.IsLineClear(from + direction * start, from + direction * (ahead - 0.8)))
-						continue;
-
-					return true;
-				}
-			}
 		}
 
 		return false;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! One of them: from his feet to the top of his head, and his hands with the weapon in front of him
+	//! \param ahead_s all the way he goes in that time counts, not only its end
+	protected bool IsInLine(notnull ChimeraCharacter friend, vector from, vector direction, float distance, float spare, float ahead_s)
+	{
+		// Nowhere near the line, without looking any closer
+		vector feet = friend.GetOrigin();
+		vector rough = feet - from;
+		float along = vector.Dot(rough, direction);
+		float far = rough.Length();
+		if (far > 6 && (along < 0 || (rough - direction * along).Length() > 5))
+			return false;
+
+		vector body = friend.EyePosition() + "0 0.15 0" - feet;
+
+		// Within arm's length one step puts him in front of the barrel
+		vector beside = rough;
+		beside[1] = 0;
+		vector level = direction;
+		level[1] = 0;
+
+		// Held out at arm's length the weapon swings about: nobody may stand right beside its muzzle
+		if (m_Brain.GetBody().m_ePose != SLB_EArmPose.NONE && beside.Length() < MUZZLE_ROOM && Math.AbsFloat(from[1] - feet[1] - 1) < 1.3)
+			return true;
+
+		if (beside.Length() < CLOSE_FRIEND && level.Length() > 0.2 && Math.AbsFloat(from[1] - feet[1] - 1) < 1.3 && vector.Dot(beside.Normalized(), level.Normalized()) > CLOSE_FRIEND_DOT)
+			return true;
+
+		// Lying down his arms and legs reach further than his middle
+		float lying = 0;
+		bool upright = friend.GetCharacterController().GetLifeState() == ECharacterLifeState.ALIVE;
+		if (!upright)
+			lying = 0.35;
+
+		// A guess far away: his rounds land all around it
+		float widest = FRIEND_WIDTH_FAR;
+		if (spare > 0)
+			widest = FRIEND_WIDTH_GUESS;
+
+		vector step = GetFriendSpeed(friend) * ahead_s;
+		float ahead;
+		for (int part = 0; part <= 4; part++)
+		{
+			vector offset = rough + body * (part * 0.25);
+			float gap = GetGap(offset, step, direction, ahead);
+			if (ahead < -BARREL_LENGTH || ahead > FRIEND_DISTANCE)
+				continue;
+
+			// Right beside the barrel he stands in it with one step
+			float width = FRIEND_WIDTH_BESIDE;
+			if (ahead > 0)
+				width = Math.Min(widest, FRIEND_WIDTH_NEAR + 0.035 * ahead) + spare * Math.Min(1, ahead);
+
+			if (gap > width + lying)
+				continue;
+
+			// Behind the target a wall may stop it, a miss does not stop by itself. The look goes to him and not
+			// along the barrel: that line often ends in the ground or a sill just beside him, and the next round does not.
+			float start = distance + 0.6;
+			if (ahead > start + 1 && IsProtected(friend, from + direction * start, from + offset, lying))
+			{
+				m_bWallBetween = true;
+				continue;
+			}
+
+			return true;
+		}
+
+		// Shoulder to shoulder it is the arms of the other one which get into the line
+		if (far > 4 || !upright || !friend.GetCharacterController().IsWeaponRaised())
+			return false;
+
+		vector hands = rough + body * 0.8 + friend.VectorToParent(vector.Forward) * HANDS_REACH;
+		return GetGap(hands, step, direction, ahead) < HANDS_WIDTH && ahead > -BARREL_LENGTH;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! \param lying more than 0: he lies on the ground, a line to his very middle would end in the grass
+	protected static bool IsProtected(notnull ChimeraCharacter friend, vector from, vector place, float lying)
+	{
+		if (lying > 0)
+			place = place + "0 0.25 0";
+
+		vector way = place - from;
+		float length = way.Length();
+		if (length < 1)
+			return false;
+
+		return !SLB_Utils.IsLineClear(from, from + way * ((length - 0.4) / length), friend);
+	}
+
+	protected static const float HANDS_REACH = 0.5;
+	protected static const float HANDS_WIDTH = 0.25;
+
+	//------------------------------------------------------------------------------------------------
+	//! How near something which moves by this step comes to the line
+	//! \param[out] ahead how far down the line that is
+	protected static float GetGap(vector offset, vector step, vector direction, out float ahead)
+	{
+		ahead = vector.Dot(offset, direction);
+		vector side = offset - direction * ahead;
+		float forward = vector.Dot(step, direction);
+		vector across = step - direction * forward;
+		float square = across.LengthSq();
+		if (square < 0.0004)
+			return side.Length();
+
+		float part = Math.Clamp(-vector.Dot(side, across) / square, 0, 1);
+
+		// By then he is behind the muzzle, so where he is now counts
+		if (ahead + forward * part < -BARREL_LENGTH)
+			return side.Length();
+
+		ahead += forward * part;
+		return (side + across * part).Length();
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -1136,14 +1490,22 @@ class SLB_Gun : Managed
 		if (!m_Controller.GetWeaponManagerComponent().GetCurrentMuzzleTransform(muzzle))
 			return aim;
 
+		// The same room as before the shot, or he takes a direction in which he does not fire then
+		float spare = SPARE_UNSEEN;
+		if (IsMachineGun())
+			spare += SPARE_BURST;
+
 		vector offset = aim - muzzle[3];
 		float distance = offset.Length();
-		for (int i = 0; i <= 3; i++)
+		if (!IsAnyFriendInLine(muzzle[3], offset.Normalized(), distance, spare))
+			return aim;
+
+		for (int i = 1; i <= 3; i++)
 		{
 			for (int side = -1; side <= 1; side += 2)
 			{
 				vector turned = SLB_Utils.RotateY(offset, side * i * SHIFT_ANGLE);
-				if (!IsAnyFriendInLine(muzzle[3], turned.Normalized(), distance, SPARE_UNSEEN))
+				if (!IsAnyFriendInLine(muzzle[3], turned.Normalized(), distance, spare))
 					return muzzle[3] + turned;
 			}
 		}
@@ -1186,11 +1548,13 @@ modded class SCR_CharacterDamageManagerComponent
 			return;
 
 		s_iSLB_FriendlyHits++;
+		SLB_Debug.s_iFriendlyHits++;
 		vector muzzle[4];
 		SCR_CharacterControllerComponent controller = SCR_CharacterControllerComponent.Cast(shooter.FindComponent(SCR_CharacterControllerComponent));
 		if (controller && controller.GetWeaponManagerComponent() && controller.GetWeaponManagerComponent().GetCurrentMuzzleTransform(muzzle))
-			Print(string.Format("[SLB FRIENDLY] bullet flew %1, barrel points %2, muzzle at %3, state of the victim %4, trigger %5, waits '%6'", damageContext.impactVelocity, muzzle[2], muzzle[3], ChimeraCharacter.Cast(victim).GetCharacterController().GetLifeState(), utility.m_SLB_Body.m_bFire, utility.m_SLB_Brain.GetGun().m_sWait));
+			SLB_Debug.Say(string.Format("[SLB FRIENDLY] bullet flew %1, barrel points %2, muzzle at %3, state of the victim %4, trigger %5, waits '%6'", damageContext.impactVelocity, muzzle[2], muzzle[3], ChimeraCharacter.Cast(victim).GetCharacterController().GetLifeState(), utility.m_SLB_Body.m_bFire, utility.m_SLB_Brain.GetGun().m_sWait));
 
-		Print(string.Format("[SLB FRIENDLY] hit %1: from %2 m, damage %3, group %4 %5 at %6, victim at %7, last checked %8 ms ago: %9", s_iSLB_FriendlyHits, vector.Distance(shooter.GetOrigin(), victim.GetOrigin()), damageContext.damageValue, agent.GetParentGroup(), utility.m_SLB_Brain.GetName(), shooter.GetOrigin(), victim.GetOrigin(), SLB_Utils.GetTime() - utility.m_SLB_Brain.m_fFireChecked_ms, utility.m_SLB_Brain.GetReport()));
+		SLB_Debug.Say(string.Format("[SLB FRIENDLY] last look in a frame %1 ms ago, all looks %2, let go %3 times", SLB_Utils.GetTime() - utility.m_SLB_Brain.GetGun().m_fGuard_ms, SLB_Gun.s_iGuardLooks, SLB_Gun.s_iGuardStops));
+		SLB_Debug.Say(string.Format("[SLB FRIENDLY] hit %1: from %2 m, damage %3, group %4 %5 at %6, victim at %7, last checked %8 ms ago: %9", s_iSLB_FriendlyHits, vector.Distance(shooter.GetOrigin(), victim.GetOrigin()), damageContext.damageValue, agent.GetParentGroup(), utility.m_SLB_Brain.GetName(), shooter.GetOrigin(), victim.GetOrigin(), SLB_Utils.GetTime() - utility.m_SLB_Brain.m_fFireChecked_ms, utility.m_SLB_Brain.GetReport()));
 	}
 }

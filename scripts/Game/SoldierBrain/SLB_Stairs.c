@@ -50,7 +50,7 @@ class SLB_Stair : Managed
 		}
 
 		foreach (SLB_Stair flight : house.m_aStairs)
-			Print(string.Format("[SLB HOME] stairs from %1 down to %2", flight.m_vTop, flight.m_vFoot));
+			SLB_Debug.Say(string.Format("[SLB HOME] stairs from %1 down to %2", flight.m_vTop, flight.m_vFoot));
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -93,7 +93,6 @@ class SLB_StairGuard : SLB_Decision
 	protected static const float NEAR = 14;		//!< Enemies so near to the flight concern him [m]
 	protected static const float CLOSE = 20;
 	protected static const int HOT = 4;
-	protected static const int BLIND_ROUNDS = 10;	//!< So many go out even with the edge of the floor close to the barrel
 
 	override string GetName()
 	{
@@ -190,6 +189,10 @@ class SLB_StairGuard : SLB_Decision
 	}
 
 	protected vector m_vNoWay;
+	protected vector m_vBlindAim;
+	protected vector m_vBadBlind;	//!< No round got there from here
+	protected vector m_vOutAim;
+	protected float m_fNextBlind_ms;
 
 	//------------------------------------------------------------------------------------------------
 	protected bool FindStair(bool higher)
@@ -269,7 +272,7 @@ class SLB_StairGuard : SLB_Decision
 				if (SLB_Utils.IsLineClear(place + "0 0.95 0", goal, m_Brain.GetEntity()) || !SLB_Utils.IsLineClear(place + "0 1.38 0", goal, m_Brain.GetEntity()) || m_Brain.GetSquad().IsMateWithin(m_Brain, place, 1.5))
 					continue;
 
-				float score = 0.3 * distance - SLB_Utils.CountFarViews(place + "0 0.9 0");
+				float score = 0.3 * distance - SLB_Utils.CountFarViews(place + "0 0.9 0", 14, 0.3 * distance - best);
 				if (score <= best)
 					continue;
 
@@ -308,6 +311,8 @@ class SLB_StairGuard : SLB_Decision
 	//------------------------------------------------------------------------------------------------
 	protected void Go()
 	{
+		m_vOutAim = vector.Zero;
+		m_vBadBlind = vector.Zero;
 		SetStep(SLB_EStairStep.GO, 15000);
 		m_ePose = SLB_EArmPose.NONE;
 		m_Body.m_ePose = SLB_EArmPose.NONE;
@@ -335,10 +340,16 @@ class SLB_StairGuard : SLB_Decision
 		m_Body.m_ePose = SLB_EArmPose.NONE;
 		m_Body.m_fLean = 0;
 		m_Body.m_eStance = ECharacterStance.CROUCH;
-		if (vector.DistanceXZ(m_Brain.GetPosition(), m_vSpot) > 0.4)
+		float away = vector.DistanceXZ(m_Brain.GetPosition(), m_vSpot);
+		if (away > 1.2)
+		{
 			m_Body.MoveTo(m_vSpot, EMovementType.RUN);
-		else
-			m_Body.Stop();
+			return;
+		}
+
+		m_Body.Stop();
+		if (away > 0.08)
+			m_Body.Shift(m_vSpot);
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -365,6 +376,11 @@ class SLB_StairGuard : SLB_Decision
 		}
 
 		bool below = IsForStair(contact);
+
+		// The part of their way he really sees from here, not the foot of the stairs behind the wall
+		if (m_eStep == SLB_EStairStep.OUT && m_vOutAim != vector.Zero)
+			aim = m_vOutAim;
+
 		if (m_eStep == SLB_EStairStep.HIDE)
 		{
 			UpdateHidden(time, contact, below, aim);
@@ -373,13 +389,19 @@ class SLB_StairGuard : SLB_Decision
 
 		if (m_eStep == SLB_EStairStep.BLIND)
 		{
-			m_Gun.Shoot(aim, true);
-			if (time - m_fStep_ms > 500 && m_Gun.m_iBlindShots < BLIND_ROUNDS)
-				m_Gun.Force(300);
+			m_Gun.Shoot(m_vBlindAim, true);
 
-			if (time > m_fStepEnd_ms || m_Gun.GetAmmo() == 0)
+			// Nothing comes out of it: he does not stand there with his arms out
+			bool useless = time - m_fStep_ms > 900 && m_Gun.m_iBlindShots == 0;
+			if (useless)
 			{
-				m_Brain.Log(string.Format("blind fire down the stairs over, %1 rounds, wait '%2'", m_Gun.m_iBlindShots, m_Gun.m_sWait));
+				m_fNextBlind_ms = time + 3000;
+				m_vBadBlind = m_vBlindAim;
+			}
+
+			if (useless || time > m_fStepEnd_ms || m_Gun.GetAmmo() == 0)
+			{
+				m_Brain.Log(string.Format("blind fire down the stairs over, %1 rounds, the last ones came down %2 m from the target %3, wait '%4'", m_Gun.m_iBlindShots, m_Gun.m_fBlindMiss, m_vBlindAim, m_Gun.m_sWait));
 				Hide(Math.RandomFloat(500, 1100), "back behind the edge");
 			}
 
@@ -409,6 +431,7 @@ class SLB_StairGuard : SLB_Decision
 		if (hit || (m_Knowledge.m_fShotAt_ms > m_fStep_ms && time - m_fStep_ms > 700))
 		{
 			m_iShotAt++;
+			m_Brain.GetAdjust().OnShotAt();
 			if (hit)
 				m_iShotAt++;
 
@@ -427,6 +450,15 @@ class SLB_StairGuard : SLB_Decision
 			m_Body.Stop();
 
 		m_Gun.Watch(aim);
+		if (!m_Body.m_bMove)
+		{
+			vector way = m_Stair.m_vFoot;
+			if (below)
+				way = contact.m_vPosition;
+
+			m_Brain.GetAdjust().Ask(m_vSpot, way, false);
+		}
+
 		if (time < m_fStepEnd_ms || m_Brain.IsReloading() || m_Gun.GetAmmo() == 0)
 			return;
 
@@ -474,9 +506,24 @@ class SLB_StairGuard : SLB_Decision
 			blind = 1;
 		}
 
-		if (below && contact.GetAge() < 12 && m_Gun.HasAmmoToSpare() && Math.RandomFloat01() < blind)
+		if (below && time > m_fNextBlind_ms && contact.GetAge() < 12 && m_Gun.HasAmmoToSpare() && Math.RandomFloat01() < blind)
 		{
-			m_ePose = m_Brain.FindBlindPose(aim);
+			// Anywhere on the way they come will do, as long as the rounds get there: the furthest first
+			m_vBlindAim = aim;
+			m_ePose = SLB_EArmPose.NONE;
+			if (vector.Distance(aim, m_vBadBlind) > 0.5)
+				m_ePose = m_Brain.FindBlindPose(aim);
+
+			array<vector> points = m_Brain.GetAdjust().GetWay();
+			for (int i = points.Count() - 1; i >= 0 && m_ePose == SLB_EArmPose.NONE; i--)
+			{
+				if (points[i][1] > m_Brain.GetPosition()[1] + 0.6 || vector.Distance(points[i], m_vBadBlind) < 0.5)
+					continue;
+
+				m_vBlindAim = points[i];
+				m_ePose = m_Brain.FindBlindPose(points[i]);
+			}
+
 			if (m_ePose != SLB_EArmPose.NONE)
 			{
 				SetStep(SLB_EStairStep.BLIND, Math.RandomFloat(1500, 2600));
@@ -492,6 +539,21 @@ class SLB_StairGuard : SLB_Decision
 		m_Body.m_eStance = ECharacterStance.STAND;
 		m_Body.m_fLean = m_iSide;
 		m_Body.Stop();
+
+		// Some centimetres, the other side or lower: from where he sees most of the way they come
+		SLB_Posture posture = m_Brain.GetAdjust().TakeAnswer();
+		if (posture)
+		{
+			m_vOutAim = posture.m_vWatch;
+			m_iSide = posture.m_iLean;
+			m_Body.m_fLean = m_iSide;
+			m_Body.m_eStance = posture.m_eStance;
+			if (vector.DistanceXZ(posture.m_vPlace, m_Brain.GetPosition()) > 0.04)
+				m_Body.Shift(posture.m_vPlace);
+
+			m_Brain.Log(string.Format("ADJUSTS at the stairs: sees %1 points of the way, step %2 m, lean %3, stance %4", posture.m_iSeen, vector.DistanceXZ(posture.m_vPlace, m_Brain.GetPosition()), posture.m_iLean, posture.m_eStance));
+		}
+
 		float stay = Math.RandomFloat(1500, 2500);
 		if (!below)
 			stay = Math.RandomFloat(3000, 6000);

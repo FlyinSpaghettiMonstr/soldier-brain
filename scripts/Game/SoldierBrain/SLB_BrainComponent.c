@@ -71,9 +71,13 @@ class SLB_BrainComponent : ScriptComponent
 		if (!m_Group || !GetGame().InPlayMode() || !Replication.IsServer())
 			return;
 
+		if (SLB_Debug.s_bBaseGame)
+			return;
+
 		SLB_Squad squad = m_Group.SLB_GetSquad();
 		squad.m_eDoctrine = m_eDoctrine;
 		squad.m_eExperience = m_eExperience;
+		m_bDebug = m_bDebug || SLB_Debug.s_bOn;
 		squad.m_bDebug = m_bDebug;
 		squad.m_bStock = m_bStock;
 		if (m_bDebug)

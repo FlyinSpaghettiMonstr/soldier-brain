@@ -444,7 +444,7 @@ class SLB_Attack : Managed
 			int count;
 			foreach (SLB_Brain soldier : m_Squad.GetSoldiers())
 			{
-				if (soldier.m_iElement != element || !soldier.IsFit())
+				if (soldier.m_iElement != element || !soldier.IsFit() || soldier.IsLame())
 					continue;
 
 				sum += vector.DistanceXZ(soldier.GetPosition(), m_vEnemy);
@@ -575,7 +575,7 @@ class SLB_Attack : Managed
 		int ready;
 		foreach (SLB_Brain soldier : soldiers)
 		{
-			if (soldier.m_iElement == element)
+			if (soldier.m_iElement == element && !soldier.IsLame())
 				movers.Insert(soldier);
 			else if (soldier.IsReadyToCover())
 				ready++;
@@ -772,6 +772,13 @@ class SLB_Bound : SLB_Decision
 
 		if (active)
 			return 87;
+
+		if (m_Brain.IsLame())
+		{
+			m_Brain.Log("is hit in the legs and covers from here");
+			m_Brain.EndBound();
+			return 0;
+		}
 
 		// He fills up before he gets up
 		if (m_Brain.IsReloading() || m_Gun.GetAmmoPart() < 0.15)

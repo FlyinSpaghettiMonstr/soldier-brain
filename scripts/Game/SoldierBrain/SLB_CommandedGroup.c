@@ -453,7 +453,7 @@ class SLB_CommandedGroup : Managed
 		}
 
 		m_bDriving = false;
-		Print(string.Format("[SLB HQ] %1 gets out at %2, %3 m from the enemy", m_sName, position, Math.Round(vector.DistanceXZ(position, m_vTargetPosition))));
+		SLB_Debug.Say(string.Format("[SLB HQ] %1 gets out at %2, %3 m from the enemy", m_sName, position, Math.Round(vector.DistanceXZ(position, m_vTargetPosition))));
 		if (IsMounted())
 			AddOrderWaypoint(WAYPOINT_GET_OUT, position);
 
@@ -476,7 +476,7 @@ class SLB_CommandedGroup : Managed
 			ahead += " " + SLB_Utils.FindAnythingBetween(from, from + mat[2] * 14, vehicle) + ",";
 		}
 
-		Print(string.Format("[SLB HQ] %1 stands at %2, gave up %3, try %4, in front:%5", m_sName, position, gaveUp, m_iDriveRetries, ahead));
+		SLB_Debug.Say(string.Format("[SLB HQ] %1 stands at %2, gave up %3, try %4, in front:%5", m_sName, position, gaveUp, m_iDriveRetries, ahead));
 	}
 
 	protected bool m_bDriving;

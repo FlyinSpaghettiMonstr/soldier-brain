@@ -151,6 +151,8 @@ class SLB_Contact : Managed
 	protected static const float STEPS_ERROR = 4;
 	protected float m_fNextSteps_ms;
 	protected vector m_vHeardFrom;
+	protected float m_fEstimated_ms = -100000;
+	protected static const float ESTIMATE_MS = 400;
 
 	//------------------------------------------------------------------------------------------------
 	//! Every further shot from the same place makes the estimate a little better
@@ -175,7 +177,13 @@ class SLB_Contact : Managed
 			m_fRangeError *= REFINE_FACTOR;
 			m_fLastRefined_ms = time;
 		}
+		else if (time - m_fEstimated_ms < ESTIMATE_MS)
+		{
+			// One more shot of the same burst: he knows no more than a moment ago
+			return;
+		}
 
+		m_fEstimated_ms = time;
 		vector offset = source - listener;
 		m_fRadius = Math.Clamp(offset.Length() * 0.05, 2, 12);
 		vector estimate = listener + SLB_Utils.RotateY(offset, m_fBearingError) * (1 + m_fRangeError);
@@ -338,9 +346,9 @@ class SLB_Knowledge : Managed
 		foreach (SLB_Contact contact : m_aContacts)
 			contact.m_bVisible = false;
 
-		array<BaseTarget> targets = {};
-		m_Utility.m_PerceptionComponent.GetTargetsList(targets, ETargetCategory.ENEMY);
-		foreach (BaseTarget target : targets)
+		m_aTargets.Clear();
+		m_Utility.m_PerceptionComponent.GetTargetsList(m_aTargets, ETargetCategory.ENEMY);
+		foreach (BaseTarget target : m_aTargets)
 		{
 			if (!target || !target.GetTargetEntity() || !SLB_Utils.IsAlive(target.GetTargetEntity()))
 				continue;
@@ -417,15 +425,19 @@ class SLB_Knowledge : Managed
 	//! Here it is a place to be careful about, roughly known, like a shot he heard.
 	protected void NoticeUnclear()
 	{
-		array<BaseTarget> unclear = {};
-		m_Utility.m_PerceptionComponent.GetTargetsList(unclear, ETargetCategory.DETECTED);
-		foreach (BaseTarget target : unclear)
+		m_aTargets.Clear();
+		m_Utility.m_PerceptionComponent.GetTargetsList(m_aTargets, ETargetCategory.DETECTED);
+		foreach (BaseTarget target : m_aTargets)
 		{
-			if (!target || !target.GetTargetEntity() || target.GetTimeSinceDetected() > 2 || !SLB_Utils.IsAlive(target.GetTargetEntity()) || !IsHostile(target.GetTargetEntity()))
+			if (!target || !target.GetTargetEntity() || target.GetTimeSinceDetected() > 2)
 				continue;
 
+			// Mostly it is somebody he knows about already
 			SLB_Contact contact = Find(target.GetTargetEntity());
 			if (contact && contact.GetAge() < 4)
+				continue;
+
+			if (!SLB_Utils.IsAlive(target.GetTargetEntity()) || !IsHostile(target.GetTargetEntity()))
 				continue;
 
 			if (!contact)
@@ -436,12 +448,17 @@ class SLB_Knowledge : Managed
 		}
 	}
 
+	protected FactionAffiliationComponent m_Affiliation;
+	protected ref array<BaseTarget> m_aTargets = {};
+
 	//------------------------------------------------------------------------------------------------
 	protected bool IsHostile(notnull IEntity other)
 	{
-		FactionAffiliationComponent mine = FactionAffiliationComponent.Cast(m_Self.FindComponent(FactionAffiliationComponent));
+		if (!m_Affiliation)
+			m_Affiliation = FactionAffiliationComponent.Cast(m_Self.FindComponent(FactionAffiliationComponent));
+
 		FactionAffiliationComponent his = FactionAffiliationComponent.Cast(other.FindComponent(FactionAffiliationComponent));
-		return mine && his && mine.GetAffiliatedFaction() && his.GetAffiliatedFaction() && mine.GetAffiliatedFaction().IsFactionEnemy(his.GetAffiliatedFaction());
+		return m_Affiliation && his && m_Affiliation.GetAffiliatedFaction() && his.GetAffiliatedFaction() && m_Affiliation.GetAffiliatedFaction().IsFactionEnemy(his.GetAffiliatedFaction());
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -501,7 +518,12 @@ modded class SCR_AIConfigComponent
 		if (dangerEvent.GetDangerType() == EAIDangerEventType.Danger_GrenadeLanding)
 		{
 			IEntity grenade = dangerEvent.GetObject();
-			if (grenade && utility.m_SLB_Brain.GetKnowledge().m_Grenade != grenade)
+			IEntity known = utility.m_SLB_Brain.GetKnowledge().m_Grenade;
+			if (!grenade || known == grenade)
+				return;
+
+			// Two of them: the one beside him counts, not the last one he heard
+			if (!known || vector.Distance(grenade.GetOrigin(), utility.m_SLB_Brain.GetPosition()) < vector.Distance(known.GetOrigin(), utility.m_SLB_Brain.GetPosition()))
 			{
 				utility.m_SLB_Brain.GetKnowledge().m_Grenade = grenade;
 				utility.m_SLB_Brain.Log(string.Format("a grenade lands at %1, %2 m from him at %3, thrown by the own squad %4", grenade.GetOrigin(), vector.Distance(grenade.GetOrigin(), utility.m_SLB_Brain.GetPosition()), utility.m_SLB_Brain.GetPosition(), utility.m_SLB_Brain.GetSquad() && utility.m_SLB_Brain.GetSquad().IsOwnGrenade(grenade)));
@@ -525,9 +547,14 @@ modded class SCR_AIConfigComponent
 		if (!fire || !fire.GetInstigatorEntity())
 			return;
 
-		SCR_ChimeraAIAgent agent = SCR_ChimeraAIAgent.Cast(utility.GetOwner());
-		if (!agent || !agent.IsEnemy(fire.GetInstigatorEntity()))
-			return;
+		// Every shot comes here once for each man. Whoever is on his list was an enemy a moment ago.
+		SLB_Knowledge knowledge = utility.m_SLB_Brain.GetKnowledge();
+		if (!knowledge.Find(fire.GetInstigatorEntity()))
+		{
+			SCR_ChimeraAIAgent agent = SCR_ChimeraAIAgent.Cast(utility.GetOwner());
+			if (!agent || !agent.IsEnemy(fire.GetInstigatorEntity()))
+				return;
+		}
 
 		vector me = utility.m_OwnerEntity.GetOrigin() + "0 1 0";
 		vector offset = me - fire.GetPosition();
@@ -538,6 +565,6 @@ modded class SCR_AIConfigComponent
 			audible = SLB_AUDIBLE_SUPPRESSED;
 
 		if (close || offset.Length() < audible)
-			utility.m_SLB_Brain.GetKnowledge().OnShot(fire.GetInstigatorEntity(), fire.GetPosition(), close);
+			knowledge.OnShot(fire.GetInstigatorEntity(), fire.GetPosition(), close);
 	}
 }

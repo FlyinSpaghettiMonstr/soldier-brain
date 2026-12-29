@@ -16,6 +16,10 @@ class SLB_GrenadeWatch : Managed
 	protected bool m_bLanded;
 	protected float m_fReleased_ms;
 
+	protected vector m_vStill;
+	protected float m_fStill_ms;
+
+	protected static const float STILL_MS = 200;
 	protected static const int INTERVAL_MS = 0;
 	protected static const float CHECK_INTERVAL_MS = 200;
 	protected static const float TIMEOUT_MS = 20000;
@@ -130,6 +134,10 @@ class SLB_GrenadeWatch : Managed
 	//! Who of the own men stands in the open towards it, and who was hurt
 	protected void CheckOwnMen(bool bang)
 	{
+		// All of this is only written to the log, and it takes up to six traces for each man
+		if (!m_Group.m_bDebug)
+			return;
+
 		if (!bang)
 			m_aHealth.Clear();
 
@@ -217,7 +225,29 @@ class SLB_GrenadeWatch : Managed
 		{
 			m_bLanded = true;
 			m_fNextCheck_ms = 0;
+			SLB_Debug.s_iThrowsFailed++;
+			if (m_vTarget[1] - m_vOrigin[1] > 1.2)
+				SLB_Debug.s_iThrowsUpFailed++;
+
 			m_Group.Log(string.Format("grenade for %1 bounced back, it is at %2, in its way was %3", m_vTarget, m_vLast, SLB_Utils.FindAnythingBetween(m_vOrigin, m_vTarget, m_Grenade)));
+		}
+
+		// Stopped short, at his own feet for example, or on its way down past the floor it was meant for
+		if (vector.Distance(m_vLast, m_vStill) > 0.15)
+		{
+			m_vStill = m_vLast;
+			m_fStill_ms = time;
+		}
+
+		if (!m_bLanded && time - m_fReleased_ms > 300 && (time - m_fStill_ms > STILL_MS || (falling && m_vLast[1] < Math.Min(m_vTarget[1], m_vOrigin[1]) - 2)))
+		{
+			m_bLanded = true;
+			m_fNextCheck_ms = 0;
+			SLB_Debug.s_iThrowsFailed++;
+			if (m_vTarget[1] - m_vOrigin[1] > 1.2)
+				SLB_Debug.s_iThrowsUpFailed++;
+
+			m_Group.Log(string.Format("grenade for %1 did not get there, it is at %2 after %3 s", m_vTarget, m_vLast, (time - m_fReleased_ms) / 1000));
 		}
 
 		if (time < m_fNextCheck_ms)
@@ -306,7 +336,13 @@ class SLB_GrenadeWatch : Managed
 		{
 			m_bReleased = true;
 			m_Thrower.OnGrenadeReleased();
+			SLB_Utils.s_ThrownGrenade = m_Grenade;
 			Lob();
+			SLB_Utils.s_ThrownGrenade = null;
+			SLB_Debug.s_iThrows++;
+			if (m_vTarget[1] - m_Grenade.GetOrigin()[1] > 1.2)
+				SLB_Debug.s_iThrowsUp++;
+
 			m_Group.Log(string.Format("%1 threw from %2, he stands at %3", m_Thrower.GetName(), m_Grenade.GetOrigin(), m_Thrower.GetPosition()));
 			return;
 		}
@@ -327,10 +363,12 @@ class SLB_GrenadeWatch : Managed
 			return;
 
 		m_fNextCheck_ms = time + CHECK_INTERVAL_MS;
-		if (m_Thrower.CanThrow(m_vTarget, m_ePose))
+		// It takes him two seconds to get it out, and the others do not stand still
+		bool friends = m_Group && (m_Group.IsMateInBlast(m_vTarget, m_Thrower) || m_Thrower.GetGun().IsOutsiderNear(m_vTarget));
+		if (!friends && m_Thrower.CanThrow(m_vTarget, m_ePose))
 			return;
 
-		m_Group.Log(m_Thrower.GetName() + " does not throw, something is in the way");
+		m_Group.Log(string.Format("%1 does not throw, something is in the way, own men at the target: %2", m_Thrower.GetName(), friends));
 		m_Thrower.CancelThrow();
 		Finish();
 	}

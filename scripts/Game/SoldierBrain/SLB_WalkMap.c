@@ -1,3 +1,13 @@
+//! A place where somebody could step into his view
+class SLB_WayIn : Managed
+{
+	vector m_vPlace;			//!< The last of the way he sees, chest high
+	vector m_vBeyond;			//!< On the ground behind it
+	float m_fWay;				//!< From him to there on foot [m]
+	float m_fEnemyWay = -1;		//!< From the enemy to there, -1: unknown
+	float m_fScore;
+}
+
 //! Where one can walk around a place, found by spreading out over the walkable ground: through doors, up stairs, any building.
 //! It answers one question: on the way to that place, which is the last spot he can see from here?
 class SLB_WalkMap : Managed
@@ -42,7 +52,7 @@ class SLB_WalkMap : Managed
 	protected float m_fSince_ms;
 	protected static const float CELL = 0.8;
 	protected static const int NODES_MAX = 9000;
-	protected static const int QUERIES_PER_STEP = 200;
+	protected static const int QUERIES_PER_STEP = 40;	//!< Then it looks at the clock again, one of them may bring a dozen traces
 	protected static const float STEP_MS = 40;
 	protected static const int MAPS_MAX = 24;
 	protected static const int GOALS_MAX = 5;
@@ -206,6 +216,11 @@ class SLB_WalkMap : Managed
 	//! Is there any way at all? Costs nothing, the parts of the map are numbered once.
 	bool IsConnected(vector from, vector goal)
 	{
+		// Most maps are of another place altogether
+		float far = m_fReach + FAR_MARGIN;
+		if (vector.DistanceXZ(from, m_vCenter) > far || vector.DistanceXZ(goal, m_vCenter) > far)
+			return false;
+
 		int a = FindNearest(from);
 		if (a < 0)
 			return false;
@@ -253,6 +268,7 @@ class SLB_WalkMap : Managed
 	}
 
 	protected ref array<int> m_aParts = {};
+	protected static const float FAR_MARGIN = 8;	//!< A crossing may end a little outside of the reach [m]
 
 	//------------------------------------------------------------------------------------------------
 	//! A new game begins
@@ -429,7 +445,7 @@ class SLB_WalkMap : Managed
 			high = Math.Max(high, place[1]);
 		}
 
-		Print(string.Format("[SLB MAP] walking map around %1: %2 places, height %3 to %4, %5 gaps crossed", m_vCenter, m_aNodes.Count(), low, high, m_iGaps));
+		SLB_Debug.Say(string.Format("[SLB MAP] walking map around %1: %2 places, height %3 to %4, %5 gaps crossed", m_vCenter, m_aNodes.Count(), low, high, m_iGaps));
 		return true;
 	}
 
@@ -712,6 +728,51 @@ class SLB_WalkMap : Managed
 		return m_mBridges.Find(GetPair(from, to), kind) && kind != BLOCKED;
 	}
 
+	protected ref map<int, int> m_mHindered = new map<int, int>();
+	protected static const float HINDER_COST = 1.5;		//!< [m] as if it was so much longer
+	protected static const int HINDER_MAX = 3;
+
+	//------------------------------------------------------------------------------------------------
+	//! Somebody hangs there, on the edge of a step, a post or a dead man: from now on the piece beside it comes first
+	void Hinder(vector place, vector next)
+	{
+		int node = FindNearest(place);
+		int ahead = FindNearest(next);
+		if (node < 0 || ahead < 0)
+			return;
+
+		vector direction = SLB_Utils.DirectionXZ(place, next);
+		bool changed;
+		foreach (int i, int link : m_aLinks[node])
+		{
+			if (link != ahead && vector.Dot(SLB_Utils.DirectionXZ(m_aNodes[node], m_aNodes[link]), direction) < 0.8)
+				continue;
+
+			int count;
+			if (!m_mHindered.Find(GetPair(node, link), count))
+				count = 0;
+
+			if (count >= HINDER_MAX)
+				continue;
+
+			m_mHindered.Set(GetPair(node, link), count + 1);
+			m_aCosts[node][i] = m_aCosts[node][i] + HINDER_COST;
+			int back = m_aLinks[link].Find(node);
+			if (back >= 0)
+				m_aCosts[link][back] = m_aCosts[link][back] + HINDER_COST;
+
+			changed = true;
+		}
+
+		if (!changed)
+			return;
+
+		m_aGoals.Clear();
+		m_aFields.Clear();
+		if (SLB_Perf.s_bLog)
+			Print(string.Format("[SLB MAP] somebody hangs at %1 on the way to %2, the way beside it comes first now", place, next));
+	}
+
 	//------------------------------------------------------------------------------------------------
 	//! Somebody tried it more than once and did not get through: from now on everybody looks for another way first
 	void Block(vector place, vector next)
@@ -744,7 +805,7 @@ class SLB_WalkMap : Managed
 
 		m_aGoals.Clear();
 		m_aFields.Clear();
-		Print(string.Format("[SLB MAP] nobody gets through at %1 towards %2, %3 links are avoided now", place, next, count)
+		SLB_Debug.Say(string.Format("[SLB MAP] nobody gets through at %1 towards %2, %3 links are avoided now", place, next, count)
 			+ string.Format(" | low %1 | left %2 | right %3", SLB_Utils.FindAnythingBetween(place + "0 0.65 0", next + "0 0.65 0", null), SLB_Utils.FindAnythingBetween(place + "0 1.2 0" - SLB_Utils.RightOf(direction) * 0.28, next + "0 1.2 0" - SLB_Utils.RightOf(direction) * 0.28, null), SLB_Utils.FindAnythingBetween(place + "0 1.2 0" + SLB_Utils.RightOf(direction) * 0.28, next + "0 1.2 0" + SLB_Utils.RightOf(direction) * 0.28, null)));
 	}
 
@@ -811,9 +872,10 @@ class SLB_WalkMap : Managed
 		{
 			int best = node;
 			float bestWay = float.MAX;
-			foreach (int link : m_aLinks[node])
+			array<float> costs = m_aCosts[node];
+			foreach (int l, int link : m_aLinks[node])
 			{
-				float way = field[link] + GetCost(node, link);
+				float way = field[link] + costs[l];
 				if (field[link] >= field[node] || way >= bestWay)
 					continue;
 
@@ -877,9 +939,10 @@ class SLB_WalkMap : Managed
 		{
 			int best = node;
 			float bestWay = float.MAX;
-			foreach (int link : m_aLinks[node])
+			array<float> costs = m_aCosts[node];
+			foreach (int l, int link : m_aLinks[node])
 			{
-				float way = field[link] + GetCost(node, link);
+				float way = field[link] + costs[l];
 				if (field[link] >= field[node] || way >= bestWay)
 					continue;
 
@@ -1015,9 +1078,10 @@ class SLB_WalkMap : Managed
 		{
 			int best = node;
 			float bestWay = float.MAX;
-			foreach (int link : m_aLinks[node])
+			array<float> costs = m_aCosts[node];
+			foreach (int l, int link : m_aLinks[node])
 			{
-				float way = field[link] + GetCost(node, link);
+				float way = field[link] + costs[l];
 				if (field[link] >= field[node] || way >= bestWay)
 					continue;
 
@@ -1060,9 +1124,10 @@ class SLB_WalkMap : Managed
 		{
 			int best = node;
 			float bestWay = float.MAX;
-			foreach (int link : m_aLinks[node])
+			array<float> costs = m_aCosts[node];
+			foreach (int l, int link : m_aLinks[node])
 			{
-				float length = field[link] + GetCost(node, link);
+				float length = field[link] + costs[l];
 				if (field[link] >= field[node] || length >= bestWay)
 					continue;
 
@@ -1097,6 +1162,10 @@ class SLB_WalkMap : Managed
 		else if (kind == BLOCKED)
 			cost += BLOCKED_COST;
 
+		int hindered;
+		if (m_mHindered.Find(GetPair(from, to), hindered))
+			cost += hindered * HINDER_COST;
+
 		return cost;
 	}
 
@@ -1125,20 +1194,30 @@ class SLB_WalkMap : Managed
 	{
 		int best = -1;
 		float bestDistance = 2.2;
-		for (int x = -2; x <= 2; x++)
+		for (int ring = 0; ring <= 2; ring++)
 		{
-			for (int z = -2; z <= 2; z++)
+			// Whatever lies in the outer ring is at least one cell away
+			if (ring == 2 && bestDistance <= CELL)
+				break;
+
+			for (int x = -ring; x <= ring; x++)
 			{
-				int node = GetNode(position + Vector(x * CELL, 0, z * CELL), 1.2);
-				if (node < 0)
-					continue;
+				for (int z = -ring; z <= ring; z++)
+				{
+					if (Math.AbsInt(x) != ring && Math.AbsInt(z) != ring)
+						continue;
 
-				float distance = vector.Distance(m_aNodes[node], position);
-				if (distance >= bestDistance)
-					continue;
+					int node = GetNode(position + Vector(x * CELL, 0, z * CELL), 1.2);
+					if (node < 0)
+						continue;
 
-				best = node;
-				bestDistance = distance;
+					float distance = vector.Distance(m_aNodes[node], position);
+					if (distance >= bestDistance)
+						continue;
+
+					best = node;
+					bestDistance = distance;
+				}
 			}
 		}
 
@@ -1433,6 +1512,208 @@ class SLB_WalkMap : Managed
 
 		ground = m_aNodes[node];
 		return true;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Where could anybody walk in on him? Outwards from him along all ways: wherever it goes on out of his sight is an
+	//! opening. Doors, corners, stairs and gaps all come out of that, nobody has to name them.
+	void FindOpenings(vector from, vector eye, IEntity self, vector enemy, notnull array<ref SLB_WayIn> openings)
+	{
+		openings.Clear();
+		if (!m_bDone)
+			return;
+
+		int start = FindNearest(from);
+		if (start < 0)
+			return;
+
+		array<float> field;
+		if (enemy != vector.Zero)
+			field = GetField(enemy);
+
+		array<int> open = {start};
+		array<int> hidden = {0};		// So many steps out of his sight
+		array<int> parents = {-1};
+		array<float> ways = {0};
+		map<int, bool> known = new map<int, bool>();
+		known.Set(start, true);
+		int next;
+		while (next < open.Count() && next < OPENING_NODES)
+		{
+			int node = open[next];
+			int depth = hidden[next];
+			float way = ways[next];
+			int index = next;
+			next++;
+			if (depth > 0)
+			{
+				// Two steps on, so that a table is no opening
+				if (depth >= 3)
+				{
+					int last = parents[parents[parents[index]]];
+					AddOpening(openings, m_aNodes[open[last]] + "0 1.25 0", m_aNodes[node], way, node, field);
+					continue;
+				}
+			}
+
+			if (way > OPENING_REACH)
+				continue;
+
+			array<float> costs = m_aCosts[node];
+			foreach (int l, int link : m_aLinks[node])
+			{
+				if (known.Contains(link) || costs[l] > 5)
+					continue;
+
+				known.Set(link, true);
+				int steps = 0;
+				if (depth > 0 || !SLB_Utils.IsLineClear(eye, m_aNodes[link] + "0 1.25 0", self))
+				{
+					steps = depth + 1;
+					if (depth > 0 && SLB_Utils.IsLineClear(eye, m_aNodes[link] + "0 1.25 0", self))
+						steps = 0;
+				}
+
+				open.Insert(link);
+				hidden.Insert(steps);
+				parents.Insert(index);
+				ways.Insert(way + costs[l]);
+			}
+		}
+	}
+
+	protected static const int OPENING_NODES = 140;
+	protected static const float OPENING_REACH = 13;	//!< [m] on foot
+
+	//------------------------------------------------------------------------------------------------
+	protected void AddOpening(notnull array<ref SLB_WayIn> openings, vector place, vector beyond, float way, int node, array<float> field)
+	{
+		float enemy = -1;
+		if (field && field[node] < float.MAX)
+			enemy = field[node];
+
+		foreach (SLB_WayIn other : openings)
+		{
+			if (vector.Distance(other.m_vPlace, place) > 1.7)
+				continue;
+
+			if (enemy >= 0 && (other.m_fEnemyWay < 0 || enemy < other.m_fEnemyWay))
+			{
+				other.m_fEnemyWay = enemy;
+				other.m_vBeyond = beyond;
+				other.m_vPlace = place;
+			}
+
+			return;
+		}
+
+		SLB_WayIn opening = new SLB_WayIn();
+		opening.m_vPlace = place;
+		opening.m_vBeyond = beyond;
+		opening.m_fWay = way;
+		opening.m_fEnemyWay = enemy;
+		openings.Insert(opening);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Places for a line of men who wait for something at the foot of the stairs, a door, anything: spread out along the
+	//! floor, the nearest first, out of sight of the given eye as far as there is room.
+	void FindQueue(vector from, vector eye, int count, float spacing, float reach, notnull array<vector> places)
+	{
+		places.Clear();
+		int start = FindNearest(from);
+		if (!m_bDone || start < 0)
+			return;
+
+		array<int> open = {start};
+		array<float> ways = {0};
+		map<int, bool> known = new map<int, bool>();
+		known.Set(start, true);
+		array<vector> seen = {};
+		int looks;
+		for (int next = 0; next < open.Count() && next < QUEUE_NODES && places.Count() < count; next++)
+		{
+			vector place = m_aNodes[open[next]];
+			float way = ways[next];
+			if (way >= 1 && looks < QUEUE_LOOKS && IsApart(place, places, spacing) && IsApart(place, seen, 0.7))
+			{
+				looks++;
+				if (SLB_Utils.IsLineClear(eye, place + "0 1.3 0"))
+					seen.Insert(place);
+				else
+					places.Insert(place);
+			}
+
+			array<float> costs = m_aCosts[open[next]];
+			foreach (int l, int link : m_aLinks[open[next]])
+			{
+				if (known.Contains(link) || costs[l] > 5 || way + costs[l] > reach || Math.AbsFloat(m_aNodes[link][1] - from[1]) > 0.5)
+					continue;
+
+				known.Set(link, true);
+				open.Insert(link);
+				ways.Insert(way + costs[l]);
+			}
+		}
+
+		// No room out of sight for all of them: the rest at least does not stand on top of each other
+		foreach (vector other : seen)
+		{
+			if (places.Count() < count && IsApart(other, places, spacing))
+				places.Insert(other);
+		}
+	}
+
+	protected static const int QUEUE_NODES = 260;
+	protected static const int QUEUE_LOOKS = 40;
+
+	//------------------------------------------------------------------------------------------------
+	protected bool IsApart(vector place, notnull array<vector> others, float distance)
+	{
+		foreach (vector other : others)
+		{
+			if (vector.Distance(place, other) < distance)
+				return false;
+		}
+
+		return true;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! The way somebody at the goal would walk to him, chest high, the nearest points first
+	bool GetWayTo(vector from, vector goal, notnull array<vector> points, int count)
+	{
+		points.Clear();
+		if (!m_bDone)
+			return false;
+
+		int node = FindNearest(from);
+		array<float> field = GetField(goal);
+		if (node < 0 || !field || field[node] == float.MAX)
+			return false;
+
+		vector last = from;
+		for (int step = 0; step < 200 && field[node] > 0.1 && points.Count() < count; step++)
+		{
+			int best = node;
+			foreach (int link : m_aLinks[node])
+			{
+				if (field[link] < field[best])
+					best = link;
+			}
+
+			if (best == node)
+				break;
+
+			node = best;
+			if (vector.Distance(m_aNodes[node], last) < 1.1)
+				continue;
+
+			last = m_aNodes[node];
+			points.Insert(last + "0 1.25 0");
+		}
+
+		return !points.IsEmpty();
 	}
 
 	//------------------------------------------------------------------------------------------------

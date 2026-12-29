@@ -103,6 +103,11 @@ class SLB_PeekCorner : SLB_Decision
 				if (SLB_Utils.IsLineClear(eye, sample + "0 1.3 0", m_Brain.GetEntity()))
 				{
 					visible = sample;
+
+					// He only stops for a corner in his reach, what comes further on does not matter yet
+					if (vector.DistanceXZ(me, visible) > REACH)
+						return FindOpening();
+
 					continue;
 				}
 

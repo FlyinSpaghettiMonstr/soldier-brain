@@ -738,6 +738,8 @@ class SLB_FightFromCover : SLB_Decision
 
 	protected bool m_bOut;
 	protected int m_iSide;
+	protected int m_iBurntHits;			//!< So often he had to go back in there
+	protected static const int BURNT_MAX = 2;
 	protected int m_iBurnt = -2;		//!< The side where he was shot at
 	protected float m_fStateEnd_ms;
 	protected float m_fStateStart_ms;
@@ -794,6 +796,7 @@ class SLB_FightFromCover : SLB_Decision
 		m_Body.Stop();
 		m_iEmptyLooks = 0;
 		m_iBurnt = -2;
+		m_iBurntHits = 0;
 		GoIn(SLB_Utils.GetTime(), Math.RandomFloat(200, 900), "arrived behind " + m_Brain.GetCover().m_sObject);
 	}
 
@@ -840,7 +843,14 @@ class SLB_FightFromCover : SLB_Decision
 				sides.Insert(side);
 		}
 
-		// The only way out, somebody may be waiting for him there
+		// The only way out, somebody is waiting for him there. Not a third time.
+		if (sides.IsEmpty() && m_iBurnt > -2 && m_iBurntHits >= BURNT_MAX && !m_Brain.HoldsPosition() && !m_Brain.IsLame())
+		{
+			m_iBurntHits = 0;
+			m_Brain.LeaveCover("they have that edge under fire", true);
+			return true;
+		}
+
 		if (sides.IsEmpty() && m_iBurnt > -2 && cover.HasSide(m_iBurnt))
 			sides.Insert(m_iBurnt);
 
@@ -967,7 +977,11 @@ class SLB_FightFromCover : SLB_Decision
 			}
 			else if (shotAt && time - m_fStateStart_ms > 250)
 			{
+				if (m_iBurnt != m_iSide)
+					m_iBurntHits = 0;
+
 				m_iBurnt = m_iSide;
+				m_iBurntHits++;
 				GoIn(time, Math.RandomFloat(700, 1700), "was shot at there");
 			}
 			else if (m_fBurstEnd_ms > 0 && time > m_fBurstEnd_ms)
@@ -1081,6 +1095,7 @@ class SLB_FightInOpen : SLB_Decision
 	protected float m_fNextStance_ms;
 
 	protected static const float STANCE_HOLD_MS = 4000;	//!< Every change throws the aim off for a second
+	protected static const float STANCE_CHECK_MS = 150;
 	protected static const float HIDE_REACH = 6;
 	protected float m_fStand_ms;		//!< So long he stands his ground
 	protected float m_fNextStep_ms;
@@ -1253,6 +1268,8 @@ class SLB_FightInOpen : SLB_Decision
 			else if (distance > 25 && m_Brain.SeesFromHeight(contact.GetAimPoint(), 0.4))
 				stance = ECharacterStance.PRONE;
 
+			// The same as before: the look over the ground is not needed in every frame
+			m_fNextStance_ms = time + STANCE_CHECK_MS;
 			if (stance != m_Body.m_eStance)
 				m_fNextStance_ms = time + STANCE_HOLD_MS;
 
@@ -1288,6 +1305,9 @@ class SLB_MoveUp : SLB_Decision
 	protected bool m_bLastSteps;
 	protected float m_fNextTry_ms;
 	protected float m_fSpotSeen_ms;
+	protected float m_fNextSpot_ms;
+	protected bool m_bSeesSpot;
+	protected float m_fNextGoal_ms;
 
 	protected static const float QUIET_S = 7;
 	protected static const float QUIET_INDOORS_S = 3;
@@ -1334,6 +1354,12 @@ class SLB_MoveUp : SLB_Decision
 		if (contact.GetQuietTime() < quiet || contact.m_bCanHurt || m_Knowledge.IsShotAt(quiet) || m_Knowledge.m_fSuppression > calm)
 			return 0;
 
+		if (quiet == QUIET_S && m_Brain.IsLame())
+		{
+			m_fNextTry_ms = SLB_Utils.GetTime() + 3000;
+			return 0;
+		}
+
 		// He looks first, more than once
 		if (m_Brain.IsAtCover() && m_Brain.GetFightFromCover().GetEmptyLooks() < 2)
 			return 0;
@@ -1370,6 +1396,7 @@ class SLB_MoveUp : SLB_Decision
 	override void OnStart()
 	{
 		m_fSpotSeen_ms = 0;
+		m_fNextSpot_ms = 0;
 		m_Body.m_fLean = 0;
 		m_Body.m_eStance = ECharacterStance.STAND;
 		if (m_bLastSteps)
@@ -1380,7 +1407,11 @@ class SLB_MoveUp : SLB_Decision
 
 		m_Brain.TakeCover(m_Next);
 		m_Body.MoveTo(m_Next.m_vPosition, EMovementType.RUN);
+		m_bOutside = !SLB_Utils.IsIndoors(m_Brain.GetPosition()) && !SLB_Utils.IsIndoors(m_Next.m_vPosition);
 	}
+
+	protected bool m_bOutside;
+	protected static const float SPRINT_MIN = 2.5;	//!< [m]
 
 	//------------------------------------------------------------------------------------------------
 	override void OnUpdate(float time)
@@ -1389,7 +1420,13 @@ class SLB_MoveUp : SLB_Decision
 		if (!contact)
 			return;
 
-		if (!m_bLastSteps && !contact.m_bCanHurt && vector.Distance(contact.m_vPosition, m_Brain.GetPosition()) > 30 && vector.Distance(m_Next.m_vPosition, m_Brain.GetPosition()) > 5)
+		// With the weapon up he only walks. Across the open from cover to cover it is legs that keep him alive.
+		if (!m_bLastSteps && m_bOutside && !contact.m_bVisible && vector.Distance(m_Next.m_vPosition, m_Brain.GetPosition()) > SPRINT_MIN)
+		{
+			m_Body.MoveTo(m_Next.m_vPosition, EMovementType.SPRINT);
+			m_Gun.Down();
+		}
+		else if (!m_bLastSteps && !contact.m_bCanHurt && vector.Distance(contact.m_vPosition, m_Brain.GetPosition()) > 30 && vector.Distance(m_Next.m_vPosition, m_Brain.GetPosition()) > 5)
 			m_Gun.Down();
 		else
 		{
@@ -1404,12 +1441,23 @@ class SLB_MoveUp : SLB_Decision
 			return;
 		}
 
+		// Every new goal starts the search for a way again
 		vector goal;
-		if (m_Brain.FindOnNavmesh(contact.m_vPosition, 3, goal))
-			m_Body.MoveTo(goal, EMovementType.WALK);
+		if (time >= m_fNextGoal_ms || !m_Body.m_bMove)
+		{
+			m_fNextGoal_ms = time + 300;
+			if (m_Brain.FindOnNavmesh(contact.m_vPosition, 3, goal))
+				m_Body.MoveTo(goal, EMovementType.WALK);
+		}
 
 		float distance = vector.Distance(contact.m_vPosition, m_Brain.GetPosition());
-		if (distance > 12 || !m_Brain.SeesFromHeight(contact.m_vPosition + "0 0.9 0", SLB_Utils.EYE_HEIGHT_STAND))
+		if (distance <= 12 && time >= m_fNextSpot_ms)
+		{
+			m_fNextSpot_ms = time + 100;
+			m_bSeesSpot = m_Brain.SeesFromHeight(contact.m_vPosition + "0 0.9 0", SLB_Utils.EYE_HEIGHT_STAND);
+		}
+
+		if (distance > 12 || !m_bSeesSpot)
 		{
 			m_fSpotSeen_ms = 0;
 			if (distance > 2 && !m_Brain.IsMoveFailing())

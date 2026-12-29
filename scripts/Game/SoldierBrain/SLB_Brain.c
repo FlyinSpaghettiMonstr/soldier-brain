@@ -1,3 +1,13 @@
+//! Where to look for somebody at one place, and until when that answer holds
+class SLB_SeenPoint : Managed
+{
+	vector m_vFor;
+	vector m_vFrom;
+	vector m_vPoint;
+	bool m_bFound;
+	float m_fEnd_ms;
+}
+
 //! One soldier. He senses, picks one decision and sticks to it. Nothing else gives orders to his body.
 class SLB_Brain : Managed
 {
@@ -329,14 +339,43 @@ class SLB_Brain : Managed
 	bool IsHolding() { return m_eTask == SLB_ETaskType.HOLD; }
 	bool IsDoorLean() { return m_iDoorLean != 0; }
 	int GetDoorLean() { return m_iDoorLean; }
+	protected float m_fNextLame_ms;
+	protected bool m_bLame;
+	protected static const float LAME = 0.35;
+
+	//------------------------------------------------------------------------------------------------
+	//! Hit in the legs he only hobbles: he fights from where he is and does not cross open ground
+	bool IsLame()
+	{
+		float time = SLB_Utils.GetTime();
+		if (time < m_fNextLame_ms)
+			return m_bLame;
+
+		m_fNextLame_ms = time + 700;
+		m_bLame = false;
+		ChimeraCharacter character = ChimeraCharacter.Cast(m_Self);
+		if (character && character.GetDamageManager())
+			m_bLame = character.GetDamageManager().GetMovementDamage() > LAME;
+
+		return m_bLame;
+	}
+
 	bool IsBlindTask() { return SLB_Utils.GetTime() < m_fBlindEnd_ms; }
 	SLB_EArmPose GetBlindPose() { return m_eBlindPose; }
 	vector GetBlindTarget() { return m_vBlindTarget; }
 	bool IsStationary() { return m_Squad && m_Squad.IsStationary(); }
-	bool IsHiding() { return false; }
 	string GetName() { return "#" + m_iNumber; }
 	bool HasAmmoToSpare() { return m_Gun.HasAmmoToSpare(); }
-	AIPathfindingComponent GetPathfinding() { return AIPathfindingComponent.Cast(m_Utility.GetAIAgent().FindComponent(AIPathfindingComponent)); }
+	protected AIPathfindingComponent m_Pathfinding;
+
+	//------------------------------------------------------------------------------------------------
+	AIPathfindingComponent GetPathfinding()
+	{
+		if (!m_Pathfinding)
+			m_Pathfinding = AIPathfindingComponent.Cast(m_Utility.GetAIAgent().FindComponent(AIPathfindingComponent));
+
+		return m_Pathfinding;
+	}
 
 	//------------------------------------------------------------------------------------------------
 	void StartTask(SLB_ETaskType task, vector position, vector watch, bool first = false)
@@ -533,9 +572,17 @@ class SLB_Brain : Managed
 	}
 
 	//------------------------------------------------------------------------------------------------
+	protected float m_fNextDoor_ms;
+
+	//------------------------------------------------------------------------------------------------
 	//! People open doors, the path does not
 	void OpenDoorAhead()
 	{
+		float time = SLB_Utils.GetTime();
+		if (time < m_fNextDoor_ms)
+			return;
+
+		m_fNextDoor_ms = time + 200;
 		vector me = GetPosition();
 		m_Body.OpenDoor(me + "0 1 0" + SLB_Utils.DirectionXZ(me, m_Body.m_vMove) * 0.6);
 	}
@@ -605,6 +652,12 @@ class SLB_Brain : Managed
 				Log("no throw, somebody stands in the way: " + GetReport());
 				return;
 			}
+		}
+
+		if (m_Gun.IsOutsiderNear(target))
+		{
+			Log("no throw, a player or another group is there: " + GetReport());
+			return;
 		}
 
 		m_eThrowPose = pose;
@@ -704,6 +757,36 @@ class SLB_Brain : Managed
 	//------------------------------------------------------------------------------------------------
 	//! Nobody throws from a doorway, that is where they shoot at
 	bool IsInDoorway(vector position)
+	{
+		float time = SLB_Utils.GetTime();
+		SLB_SeenPoint known;
+		foreach (SLB_SeenPoint asked : m_aDoorways)
+		{
+			if (time < asked.m_fEnd_ms && vector.Distance(position, asked.m_vFor) < 0.06)
+				return asked.m_bFound;
+
+			if (!known || asked.m_fEnd_ms < known.m_fEnd_ms)
+				known = asked;
+		}
+
+		if (m_aDoorways.Count() < DOORWAYS_MAX)
+		{
+			known = new SLB_SeenPoint();
+			m_aDoorways.Insert(known);
+		}
+
+		known.m_vFor = position;
+		known.m_fEnd_ms = time + DOORWAYS_MS;
+		known.m_bFound = LookForDoorway(position);
+		return known.m_bFound;
+	}
+
+	protected ref array<ref SLB_SeenPoint> m_aDoorways = {};	//!< The last places he has asked about, one look takes up to 300 traces
+	protected static const int DOORWAYS_MAX = 6;
+	protected static const float DOORWAYS_MS = 1000;
+
+	//------------------------------------------------------------------------------------------------
+	protected bool LookForDoorway(vector position)
 	{
 		vector center, axis;
 		if (!SLB_Utils.FindDoorway(position, m_Self, center, axis))
@@ -851,6 +934,9 @@ class SLB_Brain : Managed
 		if (m_Knowledge.m_Grenade == grenade)
 			return false;
 
+		if (m_Knowledge.m_Grenade && grenade && vector.Distance(m_Knowledge.m_Grenade.GetOrigin(), GetPosition()) < vector.Distance(grenade.GetOrigin(), GetPosition()))
+			return false;
+
 		m_Knowledge.m_Grenade = grenade;
 
 		// His own one came back: the throw is over, run
@@ -871,6 +957,25 @@ class SLB_Brain : Managed
 		m_fNextWatch_ms = time + 600;
 		m_vWatch = FindOpenView(target);
 		return m_vWatch;
+	}
+
+	protected vector m_vViewFor;
+	protected vector m_vView;
+	protected float m_fNextView_ms;
+	protected static const float VIEW_MS = 250;
+
+	//------------------------------------------------------------------------------------------------
+	//! For somebody on his way: 21 looks around him, but not in every frame
+	vector FindOpenViewWalking(vector target)
+	{
+		float time = SLB_Utils.GetTime();
+		if (time < m_fNextView_ms && vector.Distance(target, m_vViewFor) < 1)
+			return m_vView;
+
+		m_fNextView_ms = time + VIEW_MS;
+		m_vViewFor = target;
+		m_vView = FindOpenView(target);
+		return m_vView;
 	}
 
 	bool IsFit() { return m_Self && SLB_Utils.IsAlive(m_Self); }
@@ -909,7 +1014,7 @@ class SLB_Brain : Managed
 	//------------------------------------------------------------------------------------------------
 	void Log(string text)
 	{
-		if (m_bDebug || m_sName != "")
+		if (m_bDebug || (SLB_Debug.s_bOn && m_sName != ""))
 			Print("[SLB] " + m_sName + text);
 	}
 
@@ -965,6 +1070,7 @@ class SLB_Brain : Managed
 			m_fNextSense_ms = time + SENSE_MS;
 			int sense = SLB_Perf.Start();
 			m_Knowledge.Update();
+			SLB_Gun.UpdatePeople(time);
 			SLB_Perf.Stop("sense", sense);
 			m_Main = m_Knowledge.GetMain();
 			if (m_Main)
@@ -1030,6 +1136,8 @@ class SLB_Brain : Managed
 		one = SLB_Perf.Start();
 		CheckFriend(time);
 		SLB_Perf.Stop("  check friend", one);
+		GetAdjust().Update(time, HoldsPlace());
+		SLB_LookLog.Add(this, m_Current, time);
 		one = SLB_Perf.Start();
 		CheckHeight(time);
 		SLB_Perf.Stop("  check height", one);
@@ -1040,7 +1148,21 @@ class SLB_Brain : Managed
 		LogTurns(time);
 		CheckUseful(time);
 		SLB_Perf.Stop("checks", check);
+		int after = SLB_Perf.Start();
+		HandleWeapon();
+		SLB_Perf.Stop("weapon", after);
 
+		if (!m_bDebug)
+			return;
+
+		int draw = SLB_Perf.Start();
+		Draw(time);
+		SLB_Perf.Stop("draw", draw);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected void HandleWeapon()
+	{
 		// Whatever he does: with the weapon up and the enemy out of sight, the place where he went gets a burst now and then
 		if (m_Main && !IsGuardingInside() && m_Body.m_bAim && !m_Body.m_bFire && !m_Main.m_bVisible && !m_Gun.IsShooting() && !IsReloading() && !IsThrowing() && !IsHoldingFire() && m_Body.m_fLean == 0
 			&& !(m_Body.m_bMove && m_Body.m_eSpeed == EMovementType.SPRINT) && (m_Main.GetSeenAge() < 10 || (m_Knowledge.IsShotAt(4) && m_Main.GetAge() < 6)))
@@ -1050,13 +1172,6 @@ class SLB_Brain : Managed
 		if (!m_Body.m_bAim && m_Main && m_Main.GetAge() < 90 && !IsReloading() && !IsThrowing() && !(m_Body.m_bMove && m_Body.m_eSpeed == EMovementType.SPRINT)
 			&& m_eTask != SLB_ETaskType.STACK && m_eTask != SLB_ETaskType.HOLD && m_Gun.GetAmmo() > 0 && vector.Distance(m_Main.m_vPosition, GetPosition()) < WEAPON_UP_DISTANCE)
 			m_Gun.Watch(GetWatchPoint(m_Main));
-
-		if (!m_bDebug)
-			return;
-
-		int draw = SLB_Perf.Start();
-		Draw(time);
-		SLB_Perf.Stop("draw", draw);
 	}
 
 	protected static const float FRONT_MS = 10000;
@@ -1199,6 +1314,45 @@ class SLB_Brain : Managed
 
 		if (m_bDucks)
 			m_Body.m_fHeight = DUCK;
+	}
+
+	protected ref SLB_Adjust m_Adjust;
+
+	//------------------------------------------------------------------------------------------------
+	//! A place from which he watches, without a routine of its own for the edge he is at
+	protected bool HoldsPlace()
+	{
+		if (!m_Current || m_bOnRoof || !m_Squad || m_bSidestep || m_bLeavesDoorway || IsBlindTask())
+			return false;
+
+		if (m_Current.IsInherited(SLB_Hold))
+			return true;
+
+		SLB_Defend defend = SLB_Defend.Cast(m_Current);
+		if (defend)
+			return defend.IsInsideWithoutEdge();
+
+		// Whoever only stops for a moment on his way does not settle there
+		if (m_Current.IsInherited(SLB_DoTask) && vector.Distance(GetPosition(), m_vTask) < 1.4)
+			return m_eTask == SLB_ETaskType.HOLD || (m_eTask == SLB_ETaskType.CLEAR && !m_bStairs && !m_bPush);
+
+		return false;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	SLB_Adjust GetAdjust()
+	{
+		if (!m_Adjust)
+			m_Adjust = new SLB_Adjust(this);
+
+		return m_Adjust;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Moved a little to see better, that still counts as there
+	bool IsSettled(vector goal)
+	{
+		return m_Adjust && m_Adjust.IsSettled(goal);
 	}
 
 	protected float m_fNextHeight_ms;
@@ -1346,6 +1500,7 @@ class SLB_Brain : Managed
 			m_Body.m_bLow = false;
 	}
 
+	protected static const int DOORWAY_MS = 8;	//!< The search for a place beside the door stops after that [ms]
 	protected float m_fNextDoorway_ms;
 	protected float m_fInDoorway_ms;
 	protected bool m_bLeavesDoorway;
@@ -1401,19 +1556,25 @@ class SLB_Brain : Managed
 		}
 
 		float best = -float.MAX;
+		int start = System.GetTickCount();
 		for (float radius = 1; radius < 2.8; radius += 0.4)
 		{
+			// Further away is never better than what he has
+			if (3 - radius <= best || System.GetTickCount(start) > DOORWAY_MS)
+				break;
+
 			for (int i = 0; i < 12; i++)
 			{
 				vector place;
-				if (!FindOnNavmesh(me + SLB_Utils.RotateY(vector.Forward, 30 * i) * radius, 0.3, place) || Math.AbsFloat(place[1] - me[1]) > 0.5 || !SLB_Utils.IsIndoors(place) || IsInDoorway(place) || m_Squad.IsMateWithin(this, place, 1.2))
+				if (!FindOnNavmesh(me + SLB_Utils.RotateY(vector.Forward, 30 * i) * radius, 0.3, place) || Math.AbsFloat(place[1] - me[1]) > 0.5 || m_Squad.IsMateWithin(this, place, 1.2))
 					continue;
 
 				float score = -radius;
 				if (m_Main && !SLB_Utils.IsLineClear(m_Main.m_vPosition + "0 1.5 0", place + "0 1 0", m_Self))
 					score += 3;
 
-				if (score <= best)
+				// The dear questions last, only for a place that would win
+				if (score <= best || !SLB_Utils.IsIndoors(place) || IsInDoorway(place))
 					continue;
 
 				best = score;
@@ -1449,7 +1610,7 @@ class SLB_Brain : Managed
 			return;
 
 		m_bWasReloading = reloading;
-		if (!reloading || (!m_bDebug && m_sName == ""))
+		if (!reloading || (!m_bDebug && !SLB_Debug.s_bOn))
 			return;
 
 		string enemy = "nobody known";
@@ -1463,7 +1624,7 @@ class SLB_Brain : Managed
 	//! Around and back again within three seconds
 	protected void LogTurns(float time)
 	{
-		if (time < m_fNextTurnCheck_ms || (!m_bDebug && m_sName == ""))
+		if (time < m_fNextTurnCheck_ms || (!m_bDebug && !SLB_Debug.s_bOn))
 			return;
 
 		m_fNextTurnCheck_ms = time + 100;
@@ -1675,7 +1836,7 @@ class SLB_Brain : Managed
 	//------------------------------------------------------------------------------------------------
 	bool FindOnNavmesh(vector position, float reach, out vector result)
 	{
-		AIPathfindingComponent pathfinding = AIPathfindingComponent.Cast(m_Utility.GetAIAgent().FindComponent(AIPathfindingComponent));
+		AIPathfindingComponent pathfinding = GetPathfinding();
 		return pathfinding && pathfinding.GetClosestPositionOnNavmesh(position, Vector(reach, 2.5, reach), result);
 	}
 
@@ -1695,7 +1856,7 @@ class SLB_Brain : Managed
 		if (!SeesFromHeight(m_vWatch, SLB_Utils.GetEyeHeight(m_Controller.GetStance())))
 		{
 			vector danger;
-			if (FindDangerPoint(contact.m_vPosition, danger))
+			if (FindDangerPoint(contact.m_vPosition, danger) && !IsBehindFriends(GetPosition() + "0 1.4 0", danger))
 				m_vWatch = danger;
 			else
 				m_vWatch = FindOpenView(m_vWatch);
@@ -1704,48 +1865,96 @@ class SLB_Brain : Managed
 		return m_vWatch;
 	}
 
-	protected float m_fNextDanger_ms;
-	protected vector m_vDanger;
-	protected vector m_vDangerFor;
-	protected bool m_bDanger;
+	protected ref array<ref SLB_SeenPoint> m_aDangers = {};
+	protected ref array<ref SLB_SeenPoint> m_aOpenings = {};
+	protected static const int SEEN_POINTS = 4;		//!< So many places he asks about within a frame
+
+	//------------------------------------------------------------------------------------------------
+	//! The answer about that place, when there is one which still holds
+	protected static SLB_SeenPoint FindSeen(notnull array<ref SLB_SeenPoint> points, vector target, float time)
+	{
+		SLB_SeenPoint best;
+		float nearest = 1;
+		foreach (SLB_SeenPoint known : points)
+		{
+			float distance = vector.Distance(target, known.m_vFor);
+			if (time >= known.m_fEnd_ms || distance >= nearest)
+				continue;
+
+			best = known;
+			nearest = distance;
+		}
+
+		return best;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Room for a new answer, in place of the oldest
+	protected static SLB_SeenPoint AddSeen(notnull array<ref SLB_SeenPoint> points, vector target, vector from, float end)
+	{
+		SLB_SeenPoint point;
+		if (points.Count() < SEEN_POINTS)
+		{
+			point = new SLB_SeenPoint();
+			points.Insert(point);
+		}
+		else
+		{
+			point = points[0];
+			foreach (SLB_SeenPoint other : points)
+			{
+				if (other.m_fEnd_ms < point.m_fEnd_ms)
+					point = other;
+			}
+		}
+
+		point.m_vFor = target;
+		point.m_vFrom = from;
+		point.m_fEnd_ms = end;
+		point.m_bFound = false;
+		return point;
+	}
 
 	//------------------------------------------------------------------------------------------------
 	//! On the way the enemy would have to walk to him: the last spot he can see. There he will show up.
 	bool FindDangerPoint(vector target, out vector point)
 	{
 		float time = SLB_Utils.GetTime();
-		if (time < m_fNextDanger_ms && vector.Distance(target, m_vDangerFor) < 1)
+		SLB_SeenPoint seen = FindSeen(m_aDangers, target, time);
+		if (seen)
 		{
-			point = m_vDanger;
-			return m_bDanger;
+			point = seen.m_vPoint;
+			return seen.m_bFound;
 		}
 
-		m_fNextDanger_ms = time + 350;
-		m_vDangerFor = target;
-		m_bDanger = false;
 		vector me = GetPosition();
+		seen = AddSeen(m_aDangers, target, me, time + 350);
 		SLB_WalkMap walk = SLB_WalkMap.Find(me, target);
 		if (!walk)
 			return false;
 
 		if (!walk.m_bDone)
 		{
+			// The map does not grow more often than that either
 			walk.Build(GetPathfinding());
-			m_fNextDanger_ms = 0;
+			seen.m_fEnd_ms = time + 40;
 			return false;
 		}
 
 		vector eye = me + Vector(0, SLB_Utils.GetEyeHeight(m_Controller.GetStance()), 0);
-		m_bDanger = walk.FindDangerPoint(me, eye, target, m_Self, m_vDanger);
-		if (m_bDanger)
+		vector danger;
+		seen.m_bFound = walk.FindDangerPoint(me, eye, target, m_Self, danger);
+		seen.m_vPoint = danger;
+		if (seen.m_bFound)
 			m_iDangerFound++;
 		else
 			m_iDangerNone++;
 
-		point = m_vDanger;
-		return m_bDanger;
+		point = danger;
+		return seen.m_bFound;
 	}
 
+	protected static const float OPENING_KEEP_MS = 500;
 	static int m_iDangerFound;
 	static int m_iDangerNone;
 
@@ -1759,18 +1968,21 @@ class SLB_Brain : Managed
 
 		float time = SLB_Utils.GetTime();
 		vector me = GetPosition();
-		if (time < m_fNextOpening_ms && vector.Distance(target, m_vOpeningFor) < 1 && vector.Distance(me, m_vOpeningFrom) < 0.4)
+		SLB_SeenPoint seen = FindSeen(m_aOpenings, target, time);
+		// Whoever runs gets a new answer five times a second, not with every step
+		if (seen && (vector.Distance(me, seen.m_vFrom) < 0.4 || (time < seen.m_fEnd_ms - OPENING_KEEP_MS + 200 && vector.Distance(me, seen.m_vFrom) < 1.2)))
 		{
-			if (m_bOpeningBlocked)
-				return m_vOpening;
+			if (seen.m_bFound)
+				return seen.m_vPoint;
 
 			return target;
 		}
 
-		m_fNextOpening_ms = time + 500;
-		m_vOpeningFor = target;
-		m_vOpeningFrom = me;
-		m_bOpeningBlocked = false;
+		// He has moved on: the same place, looked at again
+		if (seen)
+			seen.m_fEnd_ms = 0;
+
+		seen = AddSeen(m_aOpenings, target, me, time + OPENING_KEEP_MS);
 		ChimeraCharacter character = ChimeraCharacter.Cast(m_Self);
 		vector eye = character.EyePosition();
 		if (SLB_Utils.IsLineClear(eye, vector.Lerp(eye, target, 0.95), m_Self))
@@ -1787,9 +1999,13 @@ class SLB_Brain : Managed
 		if (clear > 2.5 && clear > 0.7 * distance && Math.AbsFloat(target[1] - eye[1]) < 1.5)
 			return target;
 
-		m_bOpeningBlocked = true;
-		if (FindDangerPoint(target, m_vOpening))
-			return m_vOpening;
+		seen.m_bFound = true;
+		vector opening;
+		if (FindDangerPoint(target, opening) && !IsBehindFriends(eye, opening))
+		{
+			seen.m_vPoint = opening;
+			return opening;
+		}
 
 		array<vector> places = {};
 		FindLikelyPlaces(target, places);
@@ -1805,13 +2021,38 @@ class SLB_Brain : Managed
 				continue;
 
 			best = score;
-			m_vOpening = place;
+			opening = place;
 		}
 
 		if (best == float.MAX)
-			m_vOpening = FindOpenView(target);
+			opening = FindOpenView(target);
 
-		return m_vOpening;
+		seen.m_vPoint = opening;
+		return opening;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! He would have to turn around for it and look at his own men: nobody gets to him through them
+	protected bool IsBehindFriends(vector eye, vector place)
+	{
+		vector direction = SLB_Utils.DirectionXZ(eye, place);
+		return GetTurn(direction) > 70 && m_Gun.IsFriendNear(eye, direction);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! The enemy is ahead, but the opening on the way to him lies behind. Whoever holds a house fires at any door.
+	bool IsAtBack(vector enemy, vector opening)
+	{
+		if (IsStationary())
+			return false;
+
+		vector me = GetPosition();
+		vector direction = SLB_Utils.DirectionXZ(me, opening);
+		if (vector.Dot(direction, SLB_Utils.DirectionXZ(me, enemy)) > 0 || GetTurn(direction) < 80)
+			return false;
+
+		// Fired at from there it is no guess
+		return !(m_Knowledge.IsShotAt(2) && m_Knowledge.m_vShotFrom != vector.Zero && vector.Dot(direction, SLB_Utils.DirectionXZ(me, m_Knowledge.m_vShotFrom)) > 0.5);
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -1823,12 +2064,6 @@ class SLB_Brain : Managed
 		direction[1] = 0;
 		return Math.Acos(Math.Clamp(vector.Dot(facing.Normalized(), direction.Normalized()), -1, 1)) * Math.RAD2DEG;
 	}
-
-	protected float m_fNextOpening_ms;
-	protected vector m_vOpeningFor;
-	protected vector m_vOpeningFrom;
-	protected vector m_vOpening;
-	protected bool m_bOpeningBlocked;
 
 	//------------------------------------------------------------------------------------------------
 	vector FindOpenView(vector target)
@@ -1862,7 +2097,7 @@ class SLB_Brain : Managed
 	{
 		places.Clear();
 		vector danger;
-		if (FindDangerPoint(target, danger))
+		if (FindDangerPoint(target, danger) && !IsBehindFriends(GetPosition() + "0 1.4 0", danger))
 			places.Insert(danger);
 
 		vector eye = GetPosition() + Vector(0, SLB_Utils.GetEyeHeight(m_Controller.GetStance()), 0);
@@ -1924,9 +2159,12 @@ class SLB_Brain : Managed
 
 		vector right = SLB_Utils.RightOf(direction).Normalized();
 		vector hands = eye - "0 0.14 0";
-		float distance = Math.Min(8, 0.8 * vector.Distance(eye, target));
-		if (IsStationary())
-			distance = Math.Min(distance, 3);
+		float far = vector.Distance(eye, target);
+		float distance = Math.Min(6, 0.8 * far);
+
+		// Out of the window the ground or a wall may come soon, in the house it has to get to them
+		if (IsStationary() && far > 14)
+			distance = 3;
 
 		array<SLB_EArmPose> poses = {SLB_EArmPose.OVERHEAD, SLB_EArmPose.RIGHT, SLB_EArmPose.LEFT};
 		foreach (SLB_EArmPose pose : poses)

@@ -333,6 +333,7 @@ modded class SCR_CharacterControllerComponent
 {
 	protected ref SLB_ArmPose m_SLB_ArmPose;
 	protected SLB_EArmPose m_eSLB_ArmPose;
+	SLB_Gun m_SLB_Gun;		//!< Only for men with a brain, and only where that runs
 
 	//------------------------------------------------------------------------------------------------
 	//! Called on the server, shown everywhere
@@ -440,5 +441,15 @@ modded class SCR_CharacterCommandHandlerComponent
 		}
 
 		return HandleWeaponObstructionDefault(pInputCtx, pDt, pCurrentCommandID);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! The brain looks along the barrel 5 to 25 times a second, the weapon fires in every frame in between
+	override bool HandleWeaponFire(CharacterInputContext pInputCtx, float pDt, int pCurrentCommandID)
+	{
+		if (m_CharacterControllerComp && m_CharacterControllerComp.m_SLB_Gun && pInputCtx.WeaponIsPullingTrigger() && !m_CharacterControllerComp.m_SLB_Gun.MayKeepFiring())
+			pInputCtx.SetWeaponPullTrigger(false);
+
+		return HandleWeaponFireDefault(pInputCtx, pDt, pCurrentCommandID);
 	}
 }

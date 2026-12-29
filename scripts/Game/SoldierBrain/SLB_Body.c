@@ -48,7 +48,8 @@ class SLB_Body : Managed
 		SLB_Brain brain = m_Utility.m_SLB_Brain;
 		if (brain && brain.GetSquad() && !brain.GetKnowledge().m_Grenade && !(m_bMove && vector.Distance(position, m_vMove) < 0.1) && brain.GetSquad().IsForbidden(brain.GetPosition(), position))
 		{
-			brain.GetSquad().Log(string.Format("%1 stays in his house, refused %2 for %3", brain.GetName(), position, brain.GetReport()));
+			if (brain.GetSquad().m_bDebug)
+				brain.GetSquad().Log(string.Format("%1 stays in his house, refused %2 for %3", brain.GetName(), position, brain.GetReport()));
 			return;
 		}
 
@@ -60,13 +61,27 @@ class SLB_Body : Managed
 		if (m_bMove && vector.Distance(position, m_vMove) < 0.1)
 			return;
 
+		EndShift();
+
 		// The move node reads its goal once, it has to start again for a new one
 		m_bRestartMove = m_bMove;
 		m_bMove = true;
 		m_bDirect = false;
 		m_vMove = position;
 		m_fNextRoute_ms = 0;
+		m_fNextPath_ms = 0;
+		m_fNextStep_ms = 0;
 	}
+
+	protected float m_fNextStep_ms;		//!< By hand: when he looks for the next piece of his way again
+	protected bool m_bStepKnown;
+	protected vector m_vStep;
+	protected float m_fStepLeft;
+	protected int m_iBeside;			//!< The side he keeps to: -1 left, 1 right
+	protected float m_fNextBeside_ms;
+	protected static const float STEP_MS = 100;
+	protected static const float STEP_NEAR = 0.3;
+	protected static const float BESIDE_MS = 80;
 
 	//------------------------------------------------------------------------------------------------
 	//! Where the game has to bring him now: the place itself, or the doorway on the way there
@@ -83,6 +98,9 @@ class SLB_Body : Managed
 	protected bool UpdateRoute()
 	{
 		IEntity self = m_Utility.GetAIAgent().GetControlledEntity();
+		if (m_bShift && UpdateShift(self))
+			return true;
+
 		if (!self || (!m_bMove && !m_bBack && SLB_Utils.GetTime() > m_fBackEnd_ms))
 		{
 			m_bVia = false;
@@ -150,12 +168,17 @@ class SLB_Body : Managed
 		}
 
 		SLB_WalkMap walk;
-		if (!SLB_Utils.IsAt(me, m_vMove, 0.8) && (SLB_Utils.IsIndoors(m_vMove) || SLB_Utils.IsIndoors(me)))
-			walk = SLB_WalkMap.Find(me, m_vMove);
+		if (!SLB_Utils.IsAt(me, m_vMove, 0.8))
+			walk = GetWalkMap(me, time);
 
 		if (walk && !walk.m_bDone)
 		{
 			walk.Build(AIPathfindingComponent.Cast(m_Utility.GetAIAgent().FindComponent(AIPathfindingComponent)));
+
+			// Ready now: is he on it at all?
+			if (walk.m_bDone)
+				m_fNextWalkMap_ms = 0;
+
 			walk = null;
 		}
 
@@ -175,7 +198,38 @@ class SLB_Body : Managed
 			}
 
 			float stands = time - m_fMoved_ms;
-			bool known = walk && walk.GetNextOnWay(me, m_vMove, next, left, stands > 700, stands > 1600 && stands < 2600);
+
+			// He takes that long for the piece ahead of him anyway
+			if (time >= m_fNextStep_ms || vector.DistanceXZ(me, m_vFar) < STEP_NEAR)
+			{
+				m_fNextStep_ms = time + STEP_MS;
+				m_bStepKnown = walk && walk.GetNextOnWay(me, m_vMove, next, left, stands > 700, stands > 1600 && stands < 2600);
+				m_fStepLeft = left;
+				if (m_bStepKnown)
+					m_vStep = next;
+			}
+
+			next = m_vStep;
+			left = m_fStepLeft;
+			bool known = walk && m_bStepKnown;
+
+			// He moves his feet and gets no nearer
+			if (known && left < m_fLeast - 0.25)
+			{
+				m_fLeast = left;
+				m_fNearer_ms = time;
+			}
+			else if (known && time - m_fNearer_ms > HANGS_MS)
+			{
+				m_fNearer_ms = time;
+				if (!IsMateAt(me + SLB_Utils.DirectionXZ(me, next) * 0.7))
+				{
+					walk.Hinder(me, next);
+					m_fLeast = float.MAX;
+					m_fNextStep_ms = 0;
+				}
+			}
+
 			// All the way: the game would only bring him back to the wall
 			if (known && left > 0.5 && time - m_fCross_ms < 25000 && time - m_fMoved_ms < 3500 && vector.Distance(m_vMove, m_vCrossGoal) < 3)
 			{
@@ -214,10 +268,18 @@ class SLB_Body : Managed
 		}
 
 		// At the gap, or the game has brought him as far as it can
-		array<vector> path = {};
-		GetPath(path);
+		// The way of the game is copied out of it, so not in every frame
+		array<vector> path = m_aRoute;
+		if (time >= m_fNextPath_ms || time >= m_fNextRoute_ms)
+		{
+			m_fNextPath_ms = time + PATH_MS;
+			path.Clear();
+			GetPath(path);
+			m_bPathEnds = path.Count() < 2 || vector.Distance(path[path.Count() - 1], m_vMove) < 1.3;
+		}
+
 		bool atGap = m_bVia && vector.DistanceXZ(me, m_vNear) < 0.5 && Math.AbsFloat(me[1] - m_vNear[1]) < 0.9;
-		if (path.Count() < 2 || vector.Distance(path[path.Count() - 1], m_vMove) < 1.3)
+		if (m_bPathEnds)
 			m_fKnown_ms = time;
 		else if (time - m_fKnown_ms > 500)
 			atGap = true;
@@ -225,11 +287,14 @@ class SLB_Body : Managed
 		if ((atGap || time - m_fMoved_ms > 500) && walk.GetNextOnWay(me, m_vMove, next, left) && left > 0.7)
 		{
 			m_bCross = true;
+			m_fLeast = float.MAX;
+			m_fNearer_ms = time;
 			m_fCross_ms = time;
 			m_fMoved_ms = time;
 			m_vFrom = me;
 			m_vFar = next;
 			m_vCrossGoal = m_vMove;
+			m_fNextStep_ms = 0;
 			return true;
 		}
 
@@ -256,6 +321,90 @@ class SLB_Body : Managed
 		m_vNear = near;
 		m_vFar = far;
 		return false;
+	}
+
+	protected SLB_WalkMap m_WalkMap;		//!< The one for this way, the list of all maps keeps it
+	protected vector m_vWalkMapFor;
+	protected float m_fNextWalkMap_ms;
+	protected ref array<vector> m_aRoute = {};
+	protected static const float WALK_MAP_MS = 220;
+	protected bool m_bPathEnds;			//!< The way of the game gets to where he wants to go, or there is none yet
+	protected float m_fNextPath_ms;
+	protected static const float PATH_MS = 100;
+
+	//------------------------------------------------------------------------------------------------
+	//! Which map he needs does not change from one frame to the next, and to find it costs a lot
+	protected SLB_WalkMap GetWalkMap(vector me, float time)
+	{
+		if (time < m_fNextWalkMap_ms && vector.Distance(m_vMove, m_vWalkMapFor) < 1)
+			return m_WalkMap;
+
+		m_fNextWalkMap_ms = time + WALK_MAP_MS;
+		m_vWalkMapFor = m_vMove;
+		m_WalkMap = null;
+		if (SLB_Utils.IsIndoors(m_vMove) || SLB_Utils.IsIndoors(me))
+			m_WalkMap = SLB_WalkMap.Find(me, m_vMove);
+
+		return m_WalkMap;
+	}
+
+	// Some centimetres to the side, weapon up, without the walking of the game: that stops far too roughly
+	protected bool m_bShift;
+	protected vector m_vShift;
+	protected vector m_vShiftWay;
+	protected float m_fShiftEnd_ms;
+	static float s_fShiftPower = 0.5;	//!< How far the stick is pushed, 0..1
+	static float s_fShiftBrake = 0.02;	//!< Lets go so much earlier [m]
+
+	//------------------------------------------------------------------------------------------------
+	//! Whoever orders it has looked at the ground and at what is in between
+	void Shift(vector place)
+	{
+		IEntity self = m_Utility.GetAIAgent().GetControlledEntity();
+		if (!self || m_bMove)
+			return;
+
+		m_bShift = true;
+		m_vShift = place;
+		m_vShiftWay = SLB_Utils.DirectionXZ(self.GetOrigin(), place);
+		m_fShiftEnd_ms = SLB_Utils.GetTime() + 400 + 2500 * vector.DistanceXZ(self.GetOrigin(), place);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	bool IsShifting()
+	{
+		return m_bShift;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected void EndShift()
+	{
+		if (!m_bShift)
+			return;
+
+		m_bShift = false;
+		Release();
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! \return true while he is on it
+	protected bool UpdateShift(IEntity self)
+	{
+		float time = SLB_Utils.GetTime();
+		if (!self || m_bMove || m_bBack || time < m_fBackEnd_ms || time > m_fShiftEnd_ms || vector.Dot(m_vShift - self.GetOrigin(), m_vShiftWay) < s_fShiftBrake)
+		{
+			EndShift();
+			return false;
+		}
+
+		AIAgent agent = m_Utility.GetAIAgent();
+		if (!agent.GetActionManager())
+			return false;
+
+		vector local = self.VectorToLocal(SLB_Utils.DirectionXZ(self.GetOrigin(), m_vShift));
+		agent.GetActionManager().SetActionValue("CharacterForward", local[2] * s_fShiftPower);
+		agent.GetActionManager().SetActionValue("CharacterRight", local[0] * s_fShiftPower);
+		return true;
 	}
 
 	protected vector m_vFrom;
@@ -286,13 +435,24 @@ class SLB_Body : Managed
 	protected vector PassBeside(notnull IEntity self, vector me, vector goal, vector direction)
 	{
 		vector right = SLB_Utils.RightOf(direction);
-		vector ahead = (goal - me).Normalized() * SHOULDER_LOOK;
-		bool leftFree = IsShoulderFree(self, me - right * SHOULDER, ahead);
-		bool rightFree = IsShoulderFree(self, me + right * SHOULDER, ahead);
-		if (leftFree == rightFree)
+		float time = SLB_Utils.GetTime();
+		if (time >= m_fNextBeside_ms)
+		{
+			m_fNextBeside_ms = time + BESIDE_MS;
+			vector ahead = (goal - me).Normalized() * SHOULDER_LOOK;
+			bool leftFree = IsShoulderFree(self, me - right * SHOULDER, ahead);
+			bool rightFree = IsShoulderFree(self, me + right * SHOULDER, ahead);
+			m_iBeside = 0;
+			if (leftFree && !rightFree)
+				m_iBeside = -1;
+			else if (rightFree && !leftFree)
+				m_iBeside = 1;
+		}
+
+		if (m_iBeside == 0)
 			return direction;
 
-		if (leftFree)
+		if (m_iBeside < 0)
 			return (direction * 0.6 - right).Normalized();
 
 		return (direction * 0.6 + right).Normalized();
@@ -393,7 +553,26 @@ class SLB_Body : Managed
 	}
 
 	protected float m_fNextSqueeze_ms;
+	protected float m_fLeast;			//!< So near he has been
+	protected float m_fNearer_ms;
+	protected static const float HANGS_MS = 1100;
 	protected vector m_vSteer;			//!< Which way he walks by hand
+
+	//------------------------------------------------------------------------------------------------
+	protected bool IsMateAt(vector place)
+	{
+		SLB_Brain me = m_Utility.m_SLB_Brain;
+		if (!me || !me.GetSquad())
+			return false;
+
+		foreach (SLB_Brain mate : me.GetSquad().GetSoldiers())
+		{
+			if (mate && mate != me && vector.Distance(mate.GetPosition(), place) < 0.75)
+				return true;
+		}
+
+		return false;
+	}
 
 	//------------------------------------------------------------------------------------------------
 	protected bool SwapGoals(SCR_AIUtilityComponent other)
@@ -556,6 +735,9 @@ class SLB_Body : Managed
 		if (m_Movement)
 		{
 			EMovementType speed = m_eSpeed;
+			if (m_bShift)
+				speed = EMovementType.WALK;
+
 			if (m_bLow && speed == EMovementType.SPRINT)
 				speed = EMovementType.RUN;
 
@@ -743,11 +925,13 @@ class SLB_ActTask : AITaskScripted
 		if (!m_Utility || !m_Utility.m_SLB_Body)
 			return ENodeResult.FAIL;
 
-		if (m_Utility.m_SLB_Brain)
+		if (m_Utility.m_SLB_Brain && !SLB_Debug.s_bPaused)
 			m_Utility.m_SLB_Brain.Update();
 
 		SLB_Body body = m_Utility.m_SLB_Body;
+		int measure = SLB_Perf.Start();
 		bool move = body.ConsumeMove();
+		SLB_Perf.Stop("body", measure);
 		SetVariableOut(PORT_MOVE_POSITION, body.GetMoveTarget());
 		SetVariableOut(PORT_AUTO_ORIENTATION, !body.m_bAim);
 		SetVariableOut(PORT_MOVE, move);
@@ -818,7 +1002,9 @@ modded class SCR_AIUtilityComponent
 		// Nothing is happening: he follows his waypoints like anybody else, only his senses are ours already
 		if (m_SLB_Brain && m_SLB_Brain.IsAsleep())
 		{
+			int measure = SLB_Perf.Start();
 			m_SLB_Brain.UpdateAsleep();
+			SLB_Perf.Stop("asleep", measure);
 			if (m_SLB_Brain && m_SLB_Brain.IsAsleep())
 				return super.EvaluateBehavior(unknownTarget);
 		}

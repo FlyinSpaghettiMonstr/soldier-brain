@@ -5,6 +5,7 @@ class SLB_RushReload : SLB_Decision
 
 	protected float m_fNext_ms;
 	protected ref SLB_Contact m_Target;
+	protected float m_fNextGoal_ms;
 
 	protected static const float DISTANCE_MAX = 16;
 	protected static const float HEARD_DISTANCE = 9;	//!< The clatter of a magazine carries this far
@@ -72,10 +73,14 @@ class SLB_RushReload : SLB_Decision
 		if (!m_Target)
 			return;
 
-		if (vector.Distance(m_Target.m_vPosition, m_Brain.GetPosition()) > 2.5)
-			m_Body.MoveTo(m_Target.m_vPosition, EMovementType.RUN);
-		else
+		// He runs after a man who moves: a new goal in every frame would start the search for a way in every frame
+		if (vector.Distance(m_Target.m_vPosition, m_Brain.GetPosition()) <= 2.5)
 			m_Body.Stop();
+		else if (time >= m_fNextGoal_ms || !m_Body.m_bMove)
+		{
+			m_fNextGoal_ms = time + 250;
+			m_Body.MoveTo(m_Target.m_vPosition, EMovementType.RUN);
+		}
 
 		m_Gun.Shoot(m_Target.GetAimPoint());
 	}

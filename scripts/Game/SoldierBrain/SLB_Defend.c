@@ -664,6 +664,12 @@ class SLB_Defend : SLB_Decision
 	}
 
 	//------------------------------------------------------------------------------------------------
+	bool IsInsideWithoutEdge()
+	{
+		return m_eStep == SLB_EDefend.INSIDE && m_iInsideLean == 0;
+	}
+
+	//------------------------------------------------------------------------------------------------
 	bool IsInside()
 	{
 		return m_eStep == SLB_EDefend.INSIDE;
@@ -718,7 +724,25 @@ class SLB_Defend : SLB_Decision
 		{
 			m_bInsideOut = !m_bInsideOut;
 			if (!m_bInsideOut && m_Knowledge.IsShotAt(1))
+			{
 				m_iInsideShot++;
+				m_Brain.GetAdjust().OnShotAt();
+			}
+
+			SLB_Posture posture;
+			if (m_bInsideOut)
+				posture = m_Brain.GetAdjust().TakeAnswer();
+
+			if (posture)
+			{
+				m_iInsideLean = posture.m_iLean;
+				m_eInsideStance = posture.m_eStance;
+				m_vInsideWatch = posture.m_vWatch;
+				if (vector.DistanceXZ(posture.m_vPlace, m_Brain.GetPosition()) > 0.04)
+					m_Body.Shift(posture.m_vPlace);
+
+				m_Brain.Log(string.Format("ADJUSTS at the edge inside: sees %1 points of the way, step %2 m, lean %3, stance %4", posture.m_iSeen, vector.DistanceXZ(posture.m_vPlace, m_Brain.GetPosition()), posture.m_iLean, posture.m_eStance));
+			}
 
 			m_iAmmo = m_Gun.GetAmmo();
 			m_fInsideNext_ms = time + Math.RandomFloat(700, 1700);
@@ -756,6 +780,11 @@ class SLB_Defend : SLB_Decision
 		m_sReason = "leans to cover the door";
 		if (!m_bInsideOut)
 		{
+			vector way = m_vInsideWatch;
+			if (contact && contact.GetAge() < 60)
+				way = contact.m_vPosition;
+
+			m_Brain.GetAdjust().Ask(m_vInside, way, true);
 			m_sReason = "behind the edge beside the door";
 			m_Gun.Watch(m_vInsideWatch);
 			return;
@@ -1030,14 +1059,51 @@ class SLB_Defend : SLB_Decision
 	protected int m_iUseless;		//!< Looks in a row from which he could not see or shoot at the place
 
 	//------------------------------------------------------------------------------------------------
-	//! A bush or a tree in front of him does not matter, only that the rounds get out of the house
+	//! The same target for a few frames, to look for it takes some 20 traces
 	protected bool FindSuppressTarget(notnull SLB_Contact contact, out vector target)
+	{
+		float time = SLB_Utils.GetTime();
+		if (time >= m_fNextSuppress_ms || contact != m_SuppressFor || m_iLean != m_iSuppressLean)
+		{
+			m_fNextSuppress_ms = time + SUPPRESS_MS;
+			m_SuppressFor = contact;
+			m_iSuppressLean = m_iLean;
+			vector found;
+			m_bSuppress = SearchSuppressTarget(contact, found);
+			m_vSuppress = found;
+		}
+
+		target = m_vSuppress;
+		return m_bSuppress;
+	}
+
+	protected SLB_Contact m_SuppressFor;
+	protected int m_iSuppressLean;
+	protected vector m_vSuppress;
+	protected bool m_bSuppress;
+	protected float m_fNextSuppress_ms;
+	protected static const float SUPPRESS_MS = 200;
+
+	//------------------------------------------------------------------------------------------------
+	//! A bush or a tree in front of him does not matter, only that the rounds get out of the house
+	protected bool GetsOut(vector eye, vector goal)
+	{
+		return SLB_Utils.IsLineClear(eye, vector.Lerp(eye, goal, Math.Min(0.75, 12 / Math.Max(vector.Distance(eye, goal), 1))), m_Brain.GetEntity());
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected bool SearchSuppressTarget(notnull SLB_Contact contact, out vector target)
 	{
 		vector eye = m_Brain.GetPosition() + Vector(0, SLB_Utils.GetEyeHeight(m_Body.m_eStance), 0);
 		if (m_iLean != 0)
 			eye += SLB_Utils.RightOf(SLB_Utils.DirectionXZ(eye, contact.m_vPosition)) * (m_iLean * SLB_Cover.LEAN_REACH) - "0 0.08 0";
 
-		array<vector> targets = {contact.GetAimPoint()};
+		// He himself comes first, the rest is only looked for when that does not work
+		target = contact.GetAimPoint();
+		if (GetsOut(eye, target))
+			return true;
+
+		array<vector> targets = {};
 		array<vector> places = {};
 		m_Brain.FindLikelyPlaces(contact.m_vPosition, places);
 		foreach (vector place : places)
@@ -1055,7 +1121,7 @@ class SLB_Defend : SLB_Decision
 
 		foreach (vector goal : targets)
 		{
-			if (!SLB_Utils.IsLineClear(eye, vector.Lerp(eye, goal, Math.Min(0.75, 12 / Math.Max(vector.Distance(eye, goal), 1))), m_Brain.GetEntity()))
+			if (!GetsOut(eye, goal))
 				continue;
 
 			target = goal;

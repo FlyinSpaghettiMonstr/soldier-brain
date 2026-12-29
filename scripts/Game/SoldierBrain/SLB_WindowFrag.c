@@ -114,10 +114,13 @@ class SLB_WindowFrag : SLB_Decision
 
 			// The last place with a roof is inside
 			float inside = -1;
-			for (float along = 0; along <= WINDOW_REACH; along += 0.5)
+			for (float along = WINDOW_REACH; along >= 0; along -= 0.5)
 			{
-				if (SLB_Utils.IsIndoors(enemy + outside * along + "0 0.2 0"))
-					inside = along;
+				if (!SLB_Utils.IsIndoors(enemy + outside * along + "0 0.2 0"))
+					continue;
+
+				inside = along;
+				break;
 			}
 
 			if (inside < 0 || inside >= WINDOW_REACH)
@@ -144,6 +147,12 @@ class SLB_WindowFrag : SLB_Decision
 				{
 					vector outside = SLB_Utils.RotateY(m_aOut[i], side * 18);
 					vector place;
+
+					// Too far, or further than the one he has: no need to look for the ground there
+					float least = vector.DistanceXZ(window + outside * back, me) - 1.2 + 0.5 * Math.AbsFloat(back - 8);
+					if (least >= best || least > 25)
+						continue;
+
 					if (!m_Brain.FindOnNavmesh(SLB_Utils.SnapToGround(window + outside * back), 0.8, place) || window[1] - place[1] < HEIGHT_MIN)
 					{
 						m_iNoGround++;
@@ -224,7 +233,7 @@ class SLB_WindowFrag : SLB_Decision
 		if (m_iStep != 1)
 			return;
 
-		if (time - m_fStep_ms > 400 && IsOpen())
+		if (time - m_fStep_ms > 400 && IsOpen() && !m_Brain.GetSquad().IsMateBelow(m_vWindow, m_Brain))
 		{
 			// A little deeper or less deep, as the sill allows
 			for (float depth = 0; depth < 4; depth += 0.8)

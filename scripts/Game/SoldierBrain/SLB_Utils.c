@@ -1,3 +1,11 @@
+//! One place about which somebody has asked whether it is inside a house
+class SLB_IndoorSpot : Managed
+{
+	vector m_vPosition;
+	float m_fKnown_ms;
+	bool m_bIndoors;
+}
+
 class SLB_Utils
 {
 	static const float EYE_HEIGHT_PRONE = 0.35;
@@ -117,6 +125,16 @@ class SLB_Utils
 	}
 
 	//------------------------------------------------------------------------------------------------
+	//! He himself, what he carries, or the grenade which has just left his hand
+	protected static bool IsPartOf(IEntity entity, IEntity thrower)
+	{
+		if (!entity)
+			return false;
+
+		return entity == s_ThrownGrenade || (thrower && entity.GetRootParent() == thrower);
+	}
+
+	//------------------------------------------------------------------------------------------------
 	//! Would a thrown grenade get there without hitting a frame, a wall, furniture, glass or a friend?
 	static bool IsThrowClear(vector from, vector to, IEntity thrower)
 	{
@@ -151,8 +169,19 @@ class SLB_Utils
 		if (from[1] - to[1] > 2.5 && distance < 9 && IsIndoors(to))
 			angles = s_aDownAngles;
 
+		// Up to another floor: a miss comes back down on them
+		bool high = to[1] - from[1] > UPSTAIRS;
+		if (high && !HasLanding(to, direction))
+			return false;
+
+		vector second;
+		bool hasSecond;
 		foreach (float angle : angles)
 		{
+			// Nearly straight up it falls on his own head, or over the roof
+			if (to[1] - from[1] > 2.5 && angle > 70)
+				continue;
+
 			vector unit = direction * Math.Cos(angle * Math.DEG2RAD) + vector.Up * Math.Sin(angle * Math.DEG2RAD);
 			float speed = FindThrowSpeed(unit, distance, to[1] - from[1]);
 			if (speed <= 0)
@@ -165,11 +194,43 @@ class SLB_Utils
 			if (top > Math.Max(from[1], to[1]) + INDOOR_ARC_MAX && IsIndoors(to))
 				continue;
 
-			if (IsArcClear(from, velocity, distance, thrower))
+			if (!IsArcClear(from, velocity, distance, thrower))
+				continue;
+
+			// Bullets go through things a grenade bounces off, like a railing. With a pane still in there it would always hit.
+			if (s_bThroughGlass || IsArcClear(from, velocity, distance, thrower, true))
 				return true;
+
+			s_iHiddenHits++;
+			if (!hasSecond)
+			{
+				hasSecond = true;
+				second = velocity;
+			}
 		}
 
-		return false;
+		// On his own floor or down the stairs most of them got there all the same, up the stairs they came back
+		if (!hasSecond || high)
+			return false;
+
+		velocity = second;
+		return true;
+	}
+
+	static int s_iHiddenHits;				//!< For tests: arcs free for a bullet but not for a grenade
+	static IEntity s_ThrownGrenade;			//!< Has just left the hand, not in its own way
+	protected static const float UPSTAIRS = 1.2;		//!< Above the hand [m]
+	protected static const float GRENADE_RADIUS = 0.05;
+
+	//------------------------------------------------------------------------------------------------
+	//! Is there a floor where it comes down, and a step further on? Otherwise it falls back out of the house.
+	protected static bool HasLanding(vector place, vector direction)
+	{
+		if (IsLineClear(place, place - "0 1.3 0"))
+			return false;
+
+		vector further = place + direction * 0.9;
+		return !IsLineClear(place, further) || !IsLineClear(further, further - "0 1.3 0");
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -287,11 +348,21 @@ class SLB_Utils
 	}
 
 	//------------------------------------------------------------------------------------------------
-	protected static bool IsArcClear(vector from, vector velocity, float distance, IEntity thrower)
+	//! \param asGrenade what stops a grenade, and not what stops a bullet
+	protected static bool IsArcClear(vector from, vector velocity, float distance, IEntity thrower, bool asGrenade = false)
 	{
 		TraceSphere trace = new TraceSphere();
 		trace.Radius = GRENADE_CLEARANCE;
-		trace.TargetLayers = EPhysicsLayerDefs.FireGeometry;
+		if (asGrenade)
+		{
+			trace.Radius = GRENADE_RADIUS;
+			trace.LayerMask = EPhysicsLayerPresets.Projectile;
+		}
+		else
+		{
+			trace.TargetLayers = EPhysicsLayerDefs.FireGeometry;
+		}
+
 		trace.Flags = TraceFlags.ENTS | TraceFlags.WORLD;
 		trace.Exclude = thrower;
 		vector position = from;
@@ -315,7 +386,7 @@ class SLB_Utils
 			steps = 0;
 			trace.Start = previous;
 			trace.End = position;
-			if (Trace(trace) < 1)
+			if (Trace(trace) < 1 && !(asGrenade && IsPartOf(trace.TraceEnt, thrower)))
 			{
 				if (!s_bThroughGlass)
 					return false;
@@ -400,9 +471,10 @@ class SLB_Utils
 
 	//------------------------------------------------------------------------------------------------
 	//! How far a bullet flies in this direction, at most the given distance
-	static float GetClearDistance(vector from, vector direction, float distance)
+	static float GetClearDistance(vector from, vector direction, float distance, IEntity exclude = null)
 	{
 		TraceParam trace = new TraceParam();
+		trace.Exclude = exclude;
 		trace.Start = from;
 		trace.End = from + direction * distance;
 		trace.TargetLayers = EPhysicsLayerDefs.FireGeometry;
@@ -411,8 +483,50 @@ class SLB_Utils
 	}
 
 	//------------------------------------------------------------------------------------------------
-	//! A roof above and a building around it
+	//! A roof above and a building around it. Houses do not walk away: one answer serves everybody who asks about
+	//! the same 25 centimetres for a while.
 	static bool IsIndoors(vector position)
+	{
+		BaseWorld world = GetGame().GetWorld();
+		float time = world.GetWorldTime();
+
+		// The clock starts again with every game, and these outlive it
+		if (world != s_IndoorWorld || time < s_fIndoorLast_ms || s_mIndoors.Count() >= INDOOR_SPOTS_MAX)
+		{
+			s_IndoorWorld = world;
+			s_mIndoors.Clear();
+		}
+
+		s_fIndoorLast_ms = time;
+		int x = Math.Floor(position[0] / INDOOR_CELL);
+		int y = Math.Floor(position[1] / INDOOR_CELL);
+		int z = Math.Floor(position[2] / INDOOR_CELL);
+		int key = (x & 2047) + (z & 2047) * 2048 + (y & 255) * 4194304;
+		SLB_IndoorSpot spot = s_mIndoors.Get(key);
+		if (spot && time - spot.m_fKnown_ms < INDOOR_KEEP_MS && vector.Distance(spot.m_vPosition, position) < 2 * INDOOR_CELL)
+			return spot.m_bIndoors;
+
+		if (!spot)
+		{
+			spot = new SLB_IndoorSpot();
+			s_mIndoors.Set(key, spot);
+		}
+
+		spot.m_vPosition = position;
+		spot.m_fKnown_ms = time;
+		spot.m_bIndoors = LookIndoors(position);
+		return spot.m_bIndoors;
+	}
+
+	protected static ref map<int, ref SLB_IndoorSpot> s_mIndoors = new map<int, ref SLB_IndoorSpot>();
+	protected static BaseWorld s_IndoorWorld;
+	protected static float s_fIndoorLast_ms;
+	protected static const float INDOOR_CELL = 0.25;
+	protected static const float INDOOR_KEEP_MS = 5000;
+	protected static const int INDOOR_SPOTS_MAX = 4000;
+
+	//------------------------------------------------------------------------------------------------
+	protected static bool LookIndoors(vector position)
 	{
 		// Above his own head
 		if (IsLineClear(position + "0 1.95 0", position + "0 7 0"))
@@ -454,7 +568,8 @@ class SLB_Utils
 
 	//------------------------------------------------------------------------------------------------
 	//! Over how much of the world around somebody could see him from far away: windows of a stairwell, an open side
-	static int CountFarViews(vector eye, float far = 14)
+	//! \param enough from so many on nobody wants to know how many there are
+	static int CountFarViews(vector eye, float far = 14, float enough = 1000)
 	{
 		int count;
 		for (int i = 0; i < 12; i++)
@@ -464,8 +579,12 @@ class SLB_Utils
 			{
 				vector direction = flat;
 				direction[1] = -0.25 * down;
-				if (GetClearDistance(eye, direction.Normalized(), far) >= far - 0.1)
-					count++;
+				if (GetClearDistance(eye, direction.Normalized(), far) < far - 0.1)
+					continue;
+
+				count++;
+				if (count >= enough)
+					return count;
 			}
 		}
 

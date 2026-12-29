@@ -195,6 +195,13 @@ class SLB_CloseCombat : Managed
 	protected static const float SEARCH_FAILED_MS = 8000;
 	protected static const float DANGER_DISTANCE = 5;
 
+	bool m_bHurry;		//!< A search was cut short, the squad calls again soon and not after the whole interval
+	protected ref array<IEntity> m_aOuterDoors = {};
+	protected int m_iOuterDoor;
+	protected bool m_bOuterDoors;		//!< The doors around the house are collected
+	protected ref SLB_Opening m_NearRoom;
+	protected static const int OUTER_DOORS_MS = 3;
+
 	//------------------------------------------------------------------------------------------------
 	void SLB_CloseCombat(notnull SLB_Squad group)
 	{
@@ -204,6 +211,7 @@ class SLB_CloseCombat : Managed
 	//------------------------------------------------------------------------------------------------
 	void Update(float time)
 	{
+		m_bHurry = false;
 		if (time > m_fNextHold_ms)
 		{
 			m_fNextHold_ms = time + HOLD_INTERVAL_MS;
@@ -676,6 +684,7 @@ class SLB_CloseCombat : Managed
 			m_Opening = null;
 			m_iDirection = 0;
 			m_iRejected = 0;
+			m_bOuterDoors = false;
 
 			// One man in the entrance does not make a team in the house
 			int inside;
@@ -801,9 +810,14 @@ class SLB_CloseCombat : Managed
 		if (m_bOutside)
 		{
 			// The door of the house comes first, whatever room he is in
-			SLB_Opening nearRoom = m_Opening;
-			m_Opening = null;
-			GetGame().GetWorld().QueryEntitiesBySphere(m_vEnemy, HOUSE_DISTANCE, OnOuterDoorCandidate, null, EQueryEntitiesFlags.ALL);
+			if (!RateOuterDoors())
+			{
+				m_bHurry = true;
+				return;
+			}
+
+			SLB_Opening nearRoom = m_NearRoom;
+			m_NearRoom = null;
 			if (!m_Opening && nearRoom && !SLB_Utils.IsIndoors(nearRoom.m_vPosition + nearRoom.m_vOutward * 1.3 + "0 0.1 0"))
 				m_Opening = nearRoom;
 
@@ -916,6 +930,46 @@ class SLB_CloseCombat : Managed
 	}
 
 	protected static const float DOOR_HEIGHT = 4;
+
+	//------------------------------------------------------------------------------------------------
+	//! A block of flats has dozens of doors, and each of them takes up to a hundred traces: some in each call
+	//! \return true when all of them are rated
+	protected bool RateOuterDoors()
+	{
+		if (!m_bOuterDoors)
+		{
+			m_bOuterDoors = true;
+			m_iOuterDoor = 0;
+			m_aOuterDoors.Clear();
+			m_NearRoom = m_Opening;
+			m_Opening = null;
+			GetGame().GetWorld().QueryEntitiesBySphere(m_vEnemy, HOUSE_DISTANCE, OnOuterDoorFound, null, EQueryEntitiesFlags.ALL);
+		}
+
+		int since = System.GetTickCount();
+		while (m_iOuterDoor < m_aOuterDoors.Count())
+		{
+			if (System.GetTickCount(since) >= OUTER_DOORS_MS)
+				return false;
+
+			IEntity entity = m_aOuterDoors[m_iOuterDoor];
+			m_iOuterDoor++;
+			if (entity)
+				OnOuterDoorCandidate(entity);
+		}
+
+		m_bOuterDoors = false;
+		return true;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected bool OnOuterDoorFound(IEntity entity)
+	{
+		if (entity.FindComponent(BaseDoorComponent))
+			m_aOuterDoors.Insert(entity);
+
+		return true;
+	}
 
 	//------------------------------------------------------------------------------------------------
 	//! A door with the house on one side and the street on the other, open or closed
@@ -1067,6 +1121,61 @@ class SLB_CloseCombat : Managed
 	{
 		AIPathfindingComponent pathfinding = m_Group.GetSoldiers()[0].GetPathfinding();
 		vector side = SLB_Utils.RightOf(-opening.m_vOutward);
+
+		// First the places which no window overlooks. Only when those are too few the others as well.
+		FindWindowsAbove(opening);
+		FillStackPoints(opening, eye, pathfinding, side);
+		if (!m_aWindowEyes.IsEmpty() && opening.m_aStack.Count() < 3)
+		{
+			m_aWindowEyes.Clear();
+			FillStackPoints(opening, eye, pathfinding, side);
+		}
+
+		m_aWindowEyes.Clear();
+	}
+
+	protected ref array<vector> m_aWindowEyes = {};		//!< Whoever leans out there looks down on them
+	protected static const int WINDOWS_MAX = 6;
+	protected static const float WINDOW_NEAR = 12;
+
+	//------------------------------------------------------------------------------------------------
+	protected void FindWindowsAbove(notnull SLB_Opening opening)
+	{
+		m_aWindowEyes.Clear();
+		if (!opening.m_bDoor || !m_bOutside)
+			return;
+
+		SLB_PostSet house = m_Group.FindBuildingAt(opening.m_vPosition - opening.m_vOutward * 2);
+		if (!house)
+			return;
+
+		foreach (SLB_Post post : house.m_aPosts)
+		{
+			// Only those on this side, and nobody shoots straight down along his own wall
+			if (!post.m_bHasParapet || vector.Dot(post.m_vDirection, opening.m_vOutward) < 0.3 || vector.Distance(post.m_vPosition, opening.m_vPosition) > WINDOW_NEAR)
+				continue;
+
+			m_aWindowEyes.Insert(post.m_vPosition + post.m_vDirection * 0.5 + Vector(0, VIEW_HEIGHT, 0));
+			if (m_aWindowEyes.Count() >= WINDOWS_MAX)
+				return;
+		}
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected bool IsOverlooked(vector head)
+	{
+		foreach (vector window : m_aWindowEyes)
+		{
+			if (SLB_Utils.IsLineClear(window, head))
+				return true;
+		}
+
+		return false;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected void FillStackPoints(notnull SLB_Opening opening, vector eye, AIPathfindingComponent pathfinding, vector side)
+	{
 		for (int line = 0; line < 3; line++)
 		{
 			for (int row = 0; row < 3; row++)
@@ -1195,7 +1304,7 @@ class SLB_CloseCombat : Managed
 
 		// Protected by the wall and in reach of the friends
 		vector head = onNavmesh + Vector(0, VIEW_HEIGHT, 0);
-		if (SLB_Utils.IsLineClear(eye, head) || IsSeenByOthers(head))
+		if (SLB_Utils.IsLineClear(eye, head) || IsSeenByOthers(head) || IsOverlooked(head))
 			return;
 
 		// Beside the steps on the ground, not on the other side of a wall
@@ -1351,7 +1460,7 @@ class SLB_CloseCombat : Managed
 			foreach (SLB_Brain soldier : m_aStack)
 			{
 				vector eye = soldier.GetPosition() + "0 1.5 0";
-				if (soldier.IsHiding() || vector.Distance(eye, contact.m_vPosition) > EMPTY_VIEW_DISTANCE || !SLB_Utils.IsLineClear(eye, contact.m_vPosition + "0 0.9 0", soldier.GetEntity()))
+				if (vector.Distance(eye, contact.m_vPosition) > EMPTY_VIEW_DISTANCE || !SLB_Utils.IsLineClear(eye, contact.m_vPosition + "0 0.9 0", soldier.GetEntity()))
 					continue;
 
 				m_Group.Log(string.Format("%1 sees that nobody is at %2", soldier.GetName(), contact.m_vPosition));
@@ -1586,7 +1695,10 @@ class SLB_CloseCombat : Managed
 			{
 				// Goes on in the next step
 				if (m_iThrowStep < THROW_STEPS && SLB_Utils.IsAlive(m_Thrower.GetEntity()))
+				{
+					m_bHurry = true;
 					return;
+				}
 
 				m_Group.Log(string.Format("no grenade: %1 places in the opening, %2 with an arc but own men in its reach, rest without an arc or a place to stand", m_iThrowFunnel, m_iThrowArcs));
 				m_iThrowFunnel = 0;
@@ -2078,7 +2190,7 @@ class SLB_CloseCombat : Managed
 	}
 
 	protected static const float OPENING_HALF = 0.8;		//!< Half the width, and a hand's breadth to spare
-	protected static const int THROW_SEARCH_MS = 7;
+	protected static const int THROW_SEARCH_MS = 3;
 	protected int m_iThrowCandidate;	//!< Where the search was cut short, at that spot
 	protected vector m_vThrowCutAt;
 	protected ref array<vector> m_aThrowCandidates = {};
@@ -3039,11 +3151,16 @@ class SLB_CloseCombat : Managed
 		m_aMovers.Copy(movers);
 		vector start = m_Point.GetPosition();
 		int nearest = 0;
+		float nearestOrder = float.MAX;
 		foreach (int i, vector place : m_aSweep)
 		{
 			// This floor first, then the stairs
-			if (GetSweepOrder(start, place) < GetSweepOrder(start, m_aSweep[nearest]))
-				nearest = i;
+			float placeOrder = GetSweepOrder(start, place);
+			if (placeOrder >= nearestOrder)
+				continue;
+
+			nearestOrder = placeOrder;
+			nearest = i;
 		}
 
 		vector goal = m_aSweep[nearest];
@@ -3062,6 +3179,7 @@ class SLB_CloseCombat : Managed
 		m_vGoal = goal;
 		m_iSwept++;
 		m_fStep_ms = time;
+		m_fRoom_ms = time;
 		m_vPointWas = start;
 		m_fPointWas_ms = time;
 		SLB_WalkMap walk = GetWalkMap(goal);
@@ -3088,10 +3206,13 @@ class SLB_CloseCombat : Managed
 			other = true;
 		}
 
+		m_vSecond = second;
 		if (other && walk && walk.Snap(second, ground))
 			second = ground;
 
 		int guards;
+		m_aSecond.Clear();
+		m_fSecond_ms = time;
 		vector back = SLB_Utils.DirectionXZ(goal, start);
 		foreach (SLB_Brain guard : m_aStack)
 		{
@@ -3110,6 +3231,7 @@ class SLB_CloseCombat : Managed
 					m_Group.Log(string.Format("%1 goes to %2, %3 takes %4", m_Point.GetName(), goal, guard.GetName(), second));
 
 				guard.StartTask(SLB_ETaskType.CLEAR, behind, second + "0 1.1 0");
+				m_aSecond.Insert(guard);
 				continue;
 			}
 
@@ -3169,27 +3291,54 @@ class SLB_CloseCombat : Managed
 	{
 		vector eye = soldier.GetPosition() + "0 1.5 0";
 		SLB_Contact enemy = FindOnOtherFloor(soldier.GetPosition());
-		float best = float.MAX;
+		vector me = soldier.GetPosition();
+		array<vector> places = {};
+		array<float> distances = {};
 		foreach (vector place : m_House.m_aPlaces)
 		{
-			float height = place[1] - soldier.GetPosition()[1];
+			float height = Math.AbsFloat(place[1] - me[1]);
 			// The floor above the next one cannot be seen from here
-			if (Math.AbsFloat(height) < 0.8 || Math.AbsFloat(height) > 4.2)
+			if (height < 0.8 || height > 4.2)
+				continue;
+
+			float away = vector.Distance(place, me);
+			if (away < 1.5 || away > STAIR_VIEW_MAX)
 				continue;
 
 			float distance = GetWalkingDistance(place, m_vGoal);
 			if (enemy)
 				distance = vector.Distance(place, enemy.m_vPosition);
 
-			if (distance >= best || vector.Distance(place, soldier.GetPosition()) < 1.5 || !SLB_Utils.IsLineClear(eye, place + "0 1.2 0", soldier.GetEntity()))
-				continue;
-
-			best = distance;
-			view = place + "0 1.2 0";
+			places.Insert(place);
+			distances.Insert(distance);
 		}
 
-		return best < float.MAX;
+		// The best one first, so that the first one he can see is the answer
+		for (int look = 0; look < STAIR_LOOKS && !places.IsEmpty(); look++)
+		{
+			int best = 0;
+			for (int i = 1; i < distances.Count(); i++)
+			{
+				if (distances[i] < distances[best])
+					best = i;
+			}
+
+			vector target = places[best] + "0 1.2 0";
+			if (SLB_Utils.IsLineClear(eye, target, soldier.GetEntity()))
+			{
+				view = target;
+				return true;
+			}
+
+			places.Remove(best);
+			distances.Remove(best);
+		}
+
+		return false;
 	}
+
+	protected static const float STAIR_VIEW_MAX = 14;	//!< Through a stairwell nobody sees further
+	protected static const int STAIR_LOOKS = 40;
 
 	//------------------------------------------------------------------------------------------------
 	protected SLB_Contact FindOnOtherFloor(vector position)
@@ -3221,6 +3370,7 @@ class SLB_CloseCombat : Managed
 		m_iStairArcs = 0;
 		m_bStairToldNone = false;
 		m_bStairThrowFound = false;
+		m_bKnownTried = false;
 		SLB_Contact enemy = FindOnOtherFloor(m_vFoot);
 		AIPathfindingComponent pathfinding = m_Point.GetPathfinding();
 		if (!pathfinding)
@@ -3242,7 +3392,7 @@ class SLB_CloseCombat : Managed
 	protected ref array<float> m_aLandingDistances = {};
 	protected static const float THROW_FIELD = 6;
 	protected static const float THROW_GRID = 0.9;
-	protected static const int PREPARE_MS = 6;
+	protected static const int PREPARE_MS = 3;
 
 	//------------------------------------------------------------------------------------------------
 	//! Strip by strip, all at once would be felt
@@ -3331,11 +3481,65 @@ class SLB_CloseCombat : Managed
 		return vector.DistanceXZ(spot, m_vFoot) + 2 * Math.AbsFloat(spot[1] - m_vFoot[1]);
 	}
 
+	protected bool m_bKnownTried;
+
+	//------------------------------------------------------------------------------------------------
+	//! At these stairs somebody has worked it out before: ten seconds less at the foot of them
+	protected bool FindKnownThrow()
+	{
+		if (m_fPrepareX >= 100)
+			return false;
+
+		for (int i = m_House.m_aThrowFrom.Count() - 1; i >= 0; i--)
+		{
+			vector spot = m_House.m_aThrowFrom[i];
+			vector target = m_House.m_aThrowTo[i];
+			if (vector.Distance(spot, m_vFoot) > KNOWN_THROW_REACH || Math.AbsFloat(target[1] - m_vGoal[1]) > 1)
+				continue;
+
+			bool missed;
+			foreach (vector other : m_aMissedUp)
+			{
+				if (vector.Distance(other, target) < 1.5)
+					missed = true;
+			}
+
+			if (missed)
+				continue;
+
+			SLB_Brain thrower;
+			foreach (SLB_Brain man : m_aStack)
+			{
+				if (man.HasGrenade() && !man.IsReloading() && (!thrower || vector.Distance(man.GetPosition(), spot) < vector.Distance(thrower.GetPosition(), spot)))
+					thrower = man;
+			}
+
+			if (!thrower || !thrower.CanThrowFrom(spot, target, SLB_EArmPose.NONE, true) || !m_Group.IsGrenadeSafe(target, m_aStack))
+				continue;
+
+			m_bStairThrowFound = true;
+			m_vStairSpot = spot;
+			m_vStairTarget = target;
+			m_StairThrower = thrower;
+			m_Group.Log(string.Format("the throw from %1 to %2 is known from before", spot, target));
+			return true;
+		}
+
+		return false;
+	}
+
 	//------------------------------------------------------------------------------------------------
 	//! A part of it on each call, it takes many traces
 	//! \return true when the search is over
 	protected bool SearchStairThrow()
 	{
+		if (!m_bStairThrowFound && !m_bKnownTried)
+		{
+			m_bKnownTried = true;
+			if (FindKnownThrow())
+				return true;
+		}
+
 		if (!PrepareThrowPlaces())
 			return false;
 
@@ -3378,6 +3582,8 @@ class SLB_CloseCombat : Managed
 			m_bStairThrowFound = true;
 			m_vStairSpot = spot;
 			m_vStairTarget = target;
+			m_House.m_aThrowFrom.Insert(spot);
+			m_House.m_aThrowTo.Insert(target);
 
 			// The one who is there first
 			foreach (SLB_Brain near : m_aStack)
@@ -3450,9 +3656,10 @@ class SLB_CloseCombat : Managed
 	protected bool m_bStairThrowOut;
 	protected vector m_vStairSpot;
 	protected vector m_vStairTarget;
-	protected static const int STAIR_TRACES = 220;
+	protected static const int STAIR_TRACES = 600;
+	protected static const float KNOWN_THROW_REACH = 5;
 	protected static const float STAIR_SHORT_MS = 5000;
-	protected static const float STAIR_THROW_MS = 9000;
+	protected static const float STAIR_THROW_MS = 6500;		//!< Whoever is not at his place by then does not throw
 
 	//------------------------------------------------------------------------------------------------
 	//! Somebody waits at the top of the stairs: a grenade goes up before they do
@@ -3581,6 +3788,9 @@ class SLB_CloseCombat : Managed
 	}
 
 	//------------------------------------------------------------------------------------------------
+	protected static const float FOLLOW_CHANGE = 0.6;
+
+	//------------------------------------------------------------------------------------------------
 	//! One right behind the other
 	protected void FollowPoint()
 	{
@@ -3599,6 +3809,10 @@ class SLB_CloseCombat : Managed
 			vector onNavmesh;
 			if (!behind.GetPathfinding() || !behind.GetPathfinding().GetClosestPositionOnNavmesh(place, "0.6 1 0.6", onNavmesh) || Math.AbsFloat(onNavmesh[1] - front.GetPosition()[1]) > 0.9)
 				onNavmesh = front.GetPosition();
+
+			// He is on his way to about that place: a new one each time would start the search for a way each time
+			if (behind.GetTask() == SLB_ETaskType.CLEAR && vector.Distance(behind.GetPostPosition(), onNavmesh) < FOLLOW_CHANGE)
+				continue;
 
 			behind.StartTask(SLB_ETaskType.CLEAR, onNavmesh, behind.GetTaskWatch());
 		}
@@ -3850,11 +4064,21 @@ class SLB_CloseCombat : Managed
 		m_StairThrower = null;
 		PrepareStairThrow();
 		SetStairs(SLB_EStairs.GATHER, time);
-		foreach (SLB_Brain man : m_aStack)
+
+		// Two at the steps, the others spread out behind them, out of sight from above, and look after the ways in there
+		array<vector> queue = {};
+		SLB_WalkMap walk = GetWalkMap(m_vFoot);
+		if (walk && m_aStack.Count() > 1)
+			walk.FindQueue(m_vFoot, m_vGoal + "0 1.4 0", m_aStack.Count() - 1, QUEUE_SPACING, QUEUE_REACH, queue);
+
+		foreach (int number, SLB_Brain man : m_aStack)
 		{
-			vector watch = m_vGoal + "0 1.2 0";
-			man.StartTask(SLB_ETaskType.CLEAR, m_vFoot, watch);
-			man.m_bStairs = true;
+			vector place = m_vFoot;
+			if (number > 0 && number <= queue.Count())
+				place = queue[number - 1];
+
+			man.StartTask(SLB_ETaskType.CLEAR, place, m_vGoal + "0 1.2 0");
+			man.m_bStairs = number < 2 || queue.Count() < number;
 		}
 
 		m_bLookFrag = false;
@@ -3864,6 +4088,8 @@ class SLB_CloseCombat : Managed
 		m_Group.Log(string.Format("%1 men gather at the stairs %2, they lead to %3", m_aStack.Count(), m_vFoot, m_vGoal));
 	}
 
+	protected static const float QUEUE_SPACING = 1.3;
+	protected static const float QUEUE_REACH = 7;
 	protected float m_fSwapped_ms;
 
 	//------------------------------------------------------------------------------------------------
@@ -3976,6 +4202,7 @@ class SLB_CloseCombat : Managed
 			return;
 
 		m_fNextBlindUp_ms = time + BLIND_UP_MS + Math.RandomFloat(1500, 3000);
+		last.m_bStairs = true;
 		last.BlindFire(SLB_EArmPose.OVERHEAD, view, BLIND_UP_MS);
 		m_Group.Log(last.GetName() + " fires blind up the stairs");
 	}
@@ -4060,6 +4287,9 @@ class SLB_CloseCombat : Managed
 		m_vStuck = m_Point.GetPosition();
 		m_fStuck_ms = time;
 		SetStairs(SLB_EStairs.CLIMB, time);
+		foreach (SLB_Brain climber : m_aStack)
+			climber.m_bStairs = true;
+
 		m_Point.StartTask(SLB_ETaskType.CLEAR, m_vGoal, m_Point.GetTaskWatch());
 		m_Group.Log(m_Point.GetName() + " goes first on the stairs");
 	}
@@ -4216,7 +4446,7 @@ class SLB_CloseCombat : Managed
 			m_iStairView = (m_iStairView + 1) % climbers;
 			SLB_Brain climber = m_aStack[m_iStairView];
 			vector view;
-			if (FindStairView(climber, view))
+			if (climber.m_bStairs && FindStairView(climber, view))
 				climber.SetTaskWatch(view);
 
 			SCR_CharacterControllerComponent controller = SCR_CharacterControllerComponent.Cast(m_Point.GetEntity().FindComponent(SCR_CharacterControllerComponent));
@@ -4237,11 +4467,14 @@ class SLB_CloseCombat : Managed
 				int near;
 				foreach (SLB_Brain man : m_aStack)
 				{
-					if (vector.Distance(man.GetPosition(), m_vFoot) < 3.5)
+					if (vector.Distance(man.GetPosition(), m_vFoot) < 3.5 || vector.Distance(man.GetPosition(), man.GetPostPosition()) < 1)
 						near++;
 				}
 
 				bool searched = SearchStairThrow();
+				if (!searched)
+					m_bHurry = true;
+
 				// Most of them are enough after a few seconds, the last ones follow
 				bool enough = near >= m_aStack.Count() || (elapsed > STAIR_SHORT_MS && near >= 2 && near * 2 >= m_aStack.Count());
 				if ((!enough && elapsed < STAIR_GATHER_MS) || elapsed < 1500 || (!searched && elapsed < STAIR_GATHER_MS))
@@ -4270,6 +4503,10 @@ class SLB_CloseCombat : Managed
 
 			case SLB_EStairs.THROW:
 			{
+				// Other places in case it does not work from where he stands
+				if (!m_bStairThrowOut)
+					PrepareThrowPlaces();
+
 				bool lost = !m_StairThrower || !m_aStack.Contains(m_StairThrower);
 				array<SLB_Brain> himself = {};
 				himself.Insert(m_StairThrower);
@@ -4531,8 +4768,102 @@ class SLB_CloseCombat : Managed
 	protected vector m_vPausedGoal;
 	protected float m_fPaused_ms;
 	protected float m_fSweepWas_ms;
-	protected static const float PAUSE_MAX_MS = 15000;
+	protected static const float PAUSE_MAX_MS = 8000;
 	protected int m_iOutside;
+	protected ref array<SLB_Brain> m_aSecond = {};	//!< The other pair, with a room of its own
+	protected vector m_vSecond;
+	protected float m_fSecond_ms;
+	protected float m_fNextSecond_ms;
+	protected static const float SECOND_MS = 12000;
+	protected static const float SECOND_APART = 3;
+
+	//------------------------------------------------------------------------------------------------
+	//! The other pair does not wait in its room until the first one is through: it goes on to the next one
+	protected void UpdateSecond(float time)
+	{
+		if (m_aSecond.IsEmpty() || time < m_fNextSecond_ms)
+			return;
+
+		m_fNextSecond_ms = time + 400;
+		for (int i = m_aSecond.Count() - 1; i >= 0; i--)
+		{
+			SLB_Brain man = m_aSecond[i];
+			if (!man || !m_aStack.Contains(man) || man == m_Point || !man.IsFit() || man.GetTask() != SLB_ETaskType.CLEAR)
+				m_aSecond.RemoveOrdered(i);
+		}
+
+		if (m_aSecond.IsEmpty())
+			return;
+
+		SLB_Brain lead = m_aSecond[0];
+		if (!lead.IsAtTask())
+			return;
+
+		vector me = lead.GetPosition();
+		bool there = vector.Distance(me, m_vSecond) < SWEEP_ARRIVED || IsSeenFromNear(lead, m_vSecond);
+		if (!there && time - m_fSecond_ms < SECOND_MS)
+			return;
+
+		// A look around in there before they go on
+		if (there && time - m_fSecond_ms < 1500)
+			return;
+
+		if (!m_aSeen.Contains(m_vSecond))
+			m_aSeen.Insert(m_vSecond);
+
+		vector next;
+		float best = 18;
+		foreach (vector place : m_aSweep)
+		{
+			if (m_aSeen.Contains(place) || vector.Distance(place, m_vGoal) < SECOND_APART || Math.AbsFloat(place[1] - me[1]) > 1.2)
+				continue;
+
+			vector unused;
+			float order = GetSweepOrder(me, place);
+			if (order >= best || FindShutDoor(me, place, unused))
+				continue;
+
+			best = order;
+			next = place;
+		}
+
+		if (best >= 18)
+		{
+			// Nothing left for them on this floor: one covers, the others with him
+			m_aSecond.Clear();
+			return;
+		}
+
+		m_vSecond = next;
+		m_fSecond_ms = time;
+		vector ground;
+		SLB_WalkMap walk = GetWalkMap(next);
+		if (walk && walk.Snap(next, ground))
+			next = ground;
+
+		foreach (int number, SLB_Brain other : m_aSecond)
+		{
+			vector position = next;
+			vector behind;
+			if (number > 0 && other.FindOnNavmesh(next + SLB_Utils.DirectionXZ(next, me) * (1.4 * number), 1, behind) && SLB_Utils.IsLineClear(next + "0 1.2 0", behind + "0 1.2 0"))
+				position = behind;
+
+			other.StartTask(SLB_ETaskType.CLEAR, position, next + "0 1.1 0");
+		}
+
+		m_Group.Log(string.Format("%1 has seen that room and goes on to %2", lead.GetName(), next));
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! From the doorway he sees all the way to it: that counts as having been there
+	protected bool IsSeenFromNear(notnull SLB_Brain man, vector place)
+	{
+		return m_aSeen.Contains(place) && vector.Distance(man.GetPosition(), place) < SEEN_NEAR && SLB_Utils.IsLineClear(man.GetPosition() + "0 1.5 0", place + "0 0.6 0", man.GetEntity());
+	}
+
+	protected static const float SEEN_NEAR = 2.8;
+
+	//------------------------------------------------------------------------------------------------
 	protected void UpdateSweep(float time)
 	{
 		if (m_eStairs != SLB_EStairs.NONE)
@@ -4554,6 +4885,21 @@ class SLB_CloseCombat : Managed
 			return;
 		}
 
+		// What comes next is a lot of looking at the house: one part of it in a frame
+		if (m_iChoosing == 1)
+		{
+			m_iChoosing = 2;
+			FillSweep();
+			return;
+		}
+
+		if (m_iChoosing == 2)
+		{
+			m_iChoosing = 0;
+			NextSweep(time);
+			return;
+		}
+
 		if (time > m_fNextLook_ms)
 		{
 			m_fNextLook_ms = time + 500;
@@ -4562,6 +4908,7 @@ class SLB_CloseCombat : Managed
 
 		HandOverLead(time);
 		FollowPoint();
+		UpdateSecond(time);
 
 		// Whoever fights or reloads on his way does not lose the room for it, up to a limit
 		if (m_vPausedGoal != m_vGoal)
@@ -4616,6 +4963,10 @@ class SLB_CloseCombat : Managed
 				other = true;
 		}
 
+		// A room which he looks into from the doorway needs no walk to its middle
+		if (m_Point && time - m_fStep_ms > 1000 && IsSeenFromNear(m_Point, m_vGoal))
+			other = true;
+
 		bool stuck = !other && time - m_fPointWas_ms > patience;
 		if (!other && !stuck && m_Point && m_aStack.Contains(m_Point) && vector.Distance(m_Point.GetPosition(), m_Point.GetPostPosition()) > SWEEP_ARRIVED && time - m_fStep_ms < stepTime)
 			return;
@@ -4636,10 +4987,16 @@ class SLB_CloseCombat : Managed
 				Print("[SLB CROSS] his way was " + way.DescribeWay(m_vPointWas, m_vGoal));
 		}
 
+		if (m_Point && SLB_Perf.s_bLog)
+			m_Group.Log(string.Format("room %1 took %2 s, %3 s of it %4 was busy, other %5, stuck %6, still to see %7", m_vGoal, (time - m_fRoom_ms) / 1000, m_fPaused_ms / 1000, m_Point.GetName(), other, stuck, m_aSweep.Count()) + ", now " + m_Point.GetReport());
+
 		LookAround();
-		FillSweep();
-		NextSweep(time);
+		m_iChoosing = 1;
 	}
+
+	protected float m_fRoom_ms;	//!< When they set out for this room
+
+	protected int m_iChoosing;	//!< Steps on the way to the next room, 0: has one
 
 	//------------------------------------------------------------------------------------------------
 	//! Nobody left whom the group believes to be alive in there

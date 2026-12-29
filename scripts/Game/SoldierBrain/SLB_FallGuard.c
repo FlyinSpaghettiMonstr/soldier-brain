@@ -54,7 +54,7 @@ class SLB_FallGuard
 				vector place = weapon.GetOrigin();
 				if (place[1] < GetGame().GetWorld().GetSurfaceY(place[0], place[2]) - DEPTH)
 				{
-					Print(string.Format("[SLB] a dropped weapon fell through the ground at %1, removed", place));
+					SLB_Debug.Say(string.Format("[SLB] a dropped weapon fell through the ground at %1, removed", place));
 					SCR_EntityHelper.DeleteEntityAndChildren(weapon);
 					done = true;
 				}

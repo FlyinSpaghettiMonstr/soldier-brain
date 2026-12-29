@@ -80,7 +80,7 @@ class SLB_DoTask : SLB_Decision
 		vector goal = m_Brain.GetPostPosition();
 		float left = vector.Distance(m_Brain.GetPosition(), goal);
 		bool visible = contact && contact.m_bVisible;
-		bool there = left < 0.45;
+		bool there = left < 0.45 || m_Brain.IsSettled(goal);
 		m_Body.m_ePose = SLB_EArmPose.NONE;
 		m_Body.m_fLean = 0;
 
@@ -183,6 +183,11 @@ class SLB_DoTask : SLB_Decision
 		if (task != SLB_ETaskType.STACK && m_Gun.PreFire(contact, 20))
 			return;
 
+		// Beside the entrance he does not only wait: whoever he saw a moment ago is about to show up there again
+		if (task == SLB_ETaskType.STACK && contact && !contact.m_bVisible && contact.GetSeenAge() < STACK_SEEN_S && m_Brain.GetTurn(SLB_Utils.DirectionXZ(m_Brain.GetPosition(), contact.m_vPosition)) < 60
+			&& SeesWatch(contact.GetAimPoint(), time) && m_Gun.PreFireAt(contact, contact.GetAimPoint()))
+			return;
+
 		// Through the door towards somebody who is known to be in there
 		if (task == SLB_ETaskType.ASSAULT && !there && left < 9 && contact && contact.GetAge() < 45 && Math.AbsFloat(contact.m_vPosition[1] - m_Brain.GetPosition()[1]) < 1.6
 			&& vector.Distance(contact.m_vPosition, m_Brain.GetPosition()) < 16 && m_Gun.FireAhead(m_Brain.GetTaskWatch()))
@@ -195,12 +200,30 @@ class SLB_DoTask : SLB_Decision
 
 		if ((task == SLB_ETaskType.STACK || task == SLB_ETaskType.HOLD) && left > 6 && !m_bIndoors)
 			m_Gun.Down();
-		else if (!there && task == SLB_ETaskType.CLEAR && left > 1.5 && !m_Brain.SeesFromHeight(watch, 1.5))
-			m_Gun.Watch(m_Brain.FindOpenView(goal + "0 1.2 0"));
-		else if (m_Brain.SeesFromHeight(watch, 1.5) || task == SLB_ETaskType.STACK || task == SLB_ETaskType.ASSAULT)
+		else if (task == SLB_ETaskType.STACK || task == SLB_ETaskType.ASSAULT || SeesWatch(watch, time))
 			m_Gun.Watch(watch);
+		else if (!there && task == SLB_ETaskType.CLEAR && left > 1.5)
+			m_Gun.Watch(m_Brain.FindOpenViewWalking(goal + "0 1.2 0"));
 		else
 			m_Gun.Watch(m_Brain.FindOpenViewSlow(watch));
+	}
+
+	protected static const float STACK_SEEN_S = 6;
+	protected vector m_vSeesFor;
+	protected bool m_bSees;
+	protected float m_fNextSees_ms;
+	protected static const float SEES_MS = 100;
+
+	//------------------------------------------------------------------------------------------------
+	protected bool SeesWatch(vector watch, float time)
+	{
+		if (time < m_fNextSees_ms && vector.Distance(watch, m_vSeesFor) < 0.3)
+			return m_bSees;
+
+		m_fNextSees_ms = time + SEES_MS;
+		m_vSeesFor = watch;
+		m_bSees = m_Brain.SeesFromHeight(watch, 1.5);
+		return m_bSees;
 	}
 }
 
